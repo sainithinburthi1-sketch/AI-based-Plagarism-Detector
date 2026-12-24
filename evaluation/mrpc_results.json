@@ -1,0 +1,95 @@
+{
+  "dataset": "GLUE/MRPC (Microsoft Research Paraphrase Corpus)",
+  "dataset_revision": "bcdcba79d07bc864c1c254ccfcedcce55bcc9a8c",
+  "model": "sentence-transformers/all-MiniLM-L6-v2",
+  "model_revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+  "task": "Binary pairwise paraphrase equivalence, not plagiarism detection",
+  "validation_pairs": 408,
+  "validation_positive": 279,
+  "test_pairs": 1725,
+  "test_positive": 1147,
+  "threshold_selection": "Macro-F1 on validation; evaluated once on held-out test",
+  "near_copy_threshold": 0.88,
+  "results": {
+    "tfidf": {
+      "default_threshold": 0.68,
+      "default_test": {
+        "accuracy": 0.3757,
+        "precision": 0.8889,
+        "recall": 0.0697,
+        "f1": 0.1293,
+        "macro_f1": 0.3213,
+        "balanced_accuracy": 0.5262,
+        "true_negative": 568,
+        "false_positive": 10,
+        "false_negative": 1067,
+        "true_positive": 80
+      },
+      "calibrated_threshold": 0.4,
+      "validation": {
+        "accuracy": 0.598,
+        "precision": 0.8075,
+        "recall": 0.5412,
+        "f1": 0.6481,
+        "macro_f1": 0.5897,
+        "balanced_accuracy": 0.6311,
+        "true_negative": 93,
+        "false_positive": 36,
+        "false_negative": 128,
+        "true_positive": 151
+      },
+      "calibrated_test": {
+        "accuracy": 0.6087,
+        "precision": 0.8138,
+        "recall": 0.5336,
+        "f1": 0.6445,
+        "macro_f1": 0.6047,
+        "balanced_accuracy": 0.6457,
+        "true_negative": 438,
+        "false_positive": 140,
+        "false_negative": 535,
+        "true_positive": 612
+      }
+    },
+    "hybrid": {
+      "default_threshold": 0.68,
+      "default_test": {
+        "accuracy": 0.7206,
+        "precision": 0.7422,
+        "recall": 0.8884,
+        "f1": 0.8087,
+        "macro_f1": 0.6452,
+        "balanced_accuracy": 0.638,
+        "true_negative": 224,
+        "false_positive": 354,
+        "false_negative": 128,
+        "true_positive": 1019
+      },
+      "calibrated_threshold": 0.74,
+      "validation": {
+        "accuracy": 0.7402,
+        "precision": 0.7912,
+        "recall": 0.8423,
+        "f1": 0.816,
+        "macro_f1": 0.6872,
+        "balanced_accuracy": 0.6808,
+        "true_negative": 67,
+        "false_positive": 62,
+        "false_negative": 44,
+        "true_positive": 235
+      },
+      "calibrated_test": {
+        "accuracy": 0.709,
+        "precision": 0.7731,
+        "recall": 0.796,
+        "f1": 0.7844,
+        "macro_f1": 0.6685,
+        "balanced_accuracy": 0.6662,
+        "true_negative": 310,
+        "false_positive": 268,
+        "false_negative": 234,
+        "true_positive": 913
+      }
+    }
+  }
+}

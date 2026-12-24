@@ -1,271 +1,192 @@
+"""Explainable similarity screening, not an authorship or misconduct verdict."""
+import logging
+import os
 import re
+import threading
+import unicodedata
+
 import numpy as np
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-# SentenceTransformer lazy loading
+LOG = logging.getLogger(__name__)
+MODEL_NAME = os.getenv("SEMANTIC_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+MODEL_REVISION = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
+MAX_QUERY_SENTENCES = 250
+MAX_REFERENCE_SENTENCES = 3000
+MAX_SENTENCE_CHARS = 700
 _ST_MODEL = None
 _ST_MODEL_FAILED = False
+_MODEL_LOCK = threading.RLock()
+
 
 def get_sentence_transformer_model():
-    """Lazy loader for SentenceTransformer to minimize startup time and provide smooth fallback."""
     global _ST_MODEL, _ST_MODEL_FAILED
-    if _ST_MODEL is not None:
-        return _ST_MODEL
-    if _ST_MODEL_FAILED:
+    if os.getenv("SEMANTIC_ENABLED", "1") == "0":
         return None
-    
-    try:
-        from sentence_transformers import SentenceTransformer
-        # Use lightweight & fast all-MiniLM-L6-v2
-        _ST_MODEL = SentenceTransformer('all-MiniLM-L6-v2')
-        print("[AI Engine] SentenceTransformer ('all-MiniLM-L6-v2') loaded successfully.")
+    with _MODEL_LOCK:
+        if _ST_MODEL is None and not _ST_MODEL_FAILED:
+            try:
+                import torch
+                from sentence_transformers import SentenceTransformer
+                torch.set_num_threads(min(4, os.cpu_count() or 1))
+                kwargs = {"revision": MODEL_REVISION} if MODEL_NAME == "sentence-transformers/all-MiniLM-L6-v2" else {}
+                _ST_MODEL = SentenceTransformer(MODEL_NAME, device="cpu", **kwargs)
+            except Exception:
+                LOG.warning("Semantic model unavailable; using lexical fallback.")
+                _ST_MODEL_FAILED = True
         return _ST_MODEL
-    except Exception as e:
-        print(f"[AI Engine] Could not load SentenceTransformer: {str(e)}. Using TF-IDF Fallback Engine.")
-        _ST_MODEL_FAILED = True
-        return None
+
+
+def normalize(text):
+    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+
 
 def split_into_sentences(text):
-    """Splits body text into clean, non-empty sentences."""
-    if not text:
+    if not text or not text.strip():
         return []
-    # Clean text
-    clean = text.strip()
-    # Regex split on sentence terminators while preserving sentence structure
-    raw_sentences = re.split(r'(?<=[.!?])\s+|\n+', clean)
-    sentences = []
-    for s in raw_sentences:
-        s_clean = s.strip()
-        # Keep sentences with at least 2 words or 8 characters
-        if len(s_clean.split()) >= 2 or len(s_clean) >= 8:
-            sentences.append(s_clean)
-    
-    if not sentences and clean:
-        sentences = [clean]
-    return sentences
+    chunks = []
+    for sentence in re.split(r"(?<=[.!?])\s+|\n\s*\n+", text.strip()):
+        sentence = " ".join(sentence.split())
+        if not sentence:
+            continue
+        # Split very long paragraphs, without discarding words.
+        while len(sentence) > MAX_SENTENCE_CHARS:
+            end = sentence.rfind(" ", 0, MAX_SENTENCE_CHARS + 1)
+            end = end if end > 0 else MAX_SENTENCE_CHARS
+            chunks.append(sentence[:end])
+            sentence = sentence[end:].strip()
+        if sentence:
+            chunks.append(sentence)
+    return chunks
+
 
 def compute_st_similarity(query_sentences, ref_sentences):
-    """Computes similarity matrix using SentenceTransformer embeddings."""
     model = get_sentence_transformer_model()
     if model is None:
         return None
     try:
-        q_embeds = model.encode(query_sentences, convert_to_numpy=True, normalize_embeddings=True)
-        r_embeds = model.encode(ref_sentences, convert_to_numpy=True, normalize_embeddings=True)
-        # Cosine similarity matrix shape (len(q), len(r))
-        sim_matrix = np.dot(q_embeds, r_embeds.T)
-        return np.clip(sim_matrix, 0.0, 1.0)
-    except Exception as e:
-        print(f"[AI Engine] Error in ST encoding: {e}")
+        with _MODEL_LOCK:
+            q = model.encode(query_sentences, batch_size=32, convert_to_numpy=True, normalize_embeddings=True)
+            r = model.encode(ref_sentences, batch_size=32, convert_to_numpy=True, normalize_embeddings=True)
+        return np.clip(q @ r.T, 0.0, 1.0)
+    except Exception:
+        LOG.warning("Semantic encoding failed; using lexical fallback.")
         return None
 
+
 def compute_tfidf_similarity(query_sentences, ref_sentences):
-    """Computes similarity matrix using TF-IDF n-gram vectorizer."""
     if not query_sentences or not ref_sentences:
-        return np.zeros((len(query_sentences), len(ref_sentences)))
-    
-    all_sentences = query_sentences + ref_sentences
-    vectorizer = TfidfVectorizer(ngram_range=(1, 3), analyzer='word', lowercase=True)
+        return np.zeros((len(query_sentences), len(ref_sentences)), dtype=np.float32)
     try:
-        tfidf_matrix = vectorizer.fit_transform(all_sentences)
-        q_matrix = tfidf_matrix[:len(query_sentences)]
-        r_matrix = tfidf_matrix[len(query_sentences):]
-        sim_matrix = cosine_similarity(q_matrix, r_matrix)
-        return sim_matrix
-    except Exception as e:
-        print(f"[AI Engine] Error in TF-IDF matrix: {e}")
-        return np.zeros((len(query_sentences), len(ref_sentences)))
+        vectorizer = TfidfVectorizer(analyzer="word", ngram_range=(1, 3), token_pattern=r"(?u)\b\w+\b", dtype=np.float32)
+        matrix = vectorizer.fit_transform(query_sentences + ref_sentences)
+        return cosine_similarity(matrix[:len(query_sentences)], matrix[len(query_sentences):])
+    except ValueError:  # punctuation-only text / empty vocabulary
+        return np.zeros((len(query_sentences), len(ref_sentences)), dtype=np.float32)
 
-def compute_sentence_similarity(query_sentences, ref_sentences):
-    """
-    Computes best cosine similarity matrix between query and reference sentences.
-    Prefers SentenceTransformers; blends or falls back to TF-IDF.
-    """
-    st_matrix = compute_st_similarity(query_sentences, ref_sentences)
-    tfidf_matrix = compute_tfidf_similarity(query_sentences, ref_sentences)
-    
-    if st_matrix is not None:
-        # Ensemble: 70% SentenceTransformer + 30% TF-IDF for maximum precision
-        blended = (0.75 * st_matrix) + (0.25 * tfidf_matrix)
-        return blended
-    else:
-        return tfidf_matrix
 
-def compare_documents(query_text, reference_docs, exact_threshold=0.88, paraphrase_threshold=0.68):
-    """
-    Compares a query text against a list of reference documents.
-    
-    :param query_text: Raw string or clean text of user input
-    :param reference_docs: List of dicts: [{'id': str, 'name': str, 'text': str, 'type': 'local'|'web'}]
-    :param exact_threshold: float 0-1 for exact match
-    :param paraphrase_threshold: float 0-1 for paraphrase match
-    :return: Comprehensive dict of results
-    """
-    query_sentences = split_into_sentences(query_text)
-    if not query_sentences:
-        return {
-            'overall_score': 0,
-            'plagiarized_percent': 0,
-            'exact_match_percent': 0,
-            'paraphrased_percent': 0,
-            'unique_percent': 100,
-            'total_sentences': 0,
-            'sentence_results': [],
-            'sources_summary': []
-        }
-
-    # Flatten reference sentences while keeping track of source document origin
-    ref_sentences = []
-    ref_map = [] # maps index in ref_sentences to doc metadata
-    
+def compare_documents(query_text, reference_docs, exact_threshold=0.88, paraphrase_threshold=0.74, use_semantic=True, fallback_threshold=0.40):
+    if not (0 < paraphrase_threshold < exact_threshold <= 1 and 0 < fallback_threshold < exact_threshold):
+        raise ValueError("Thresholds must satisfy 0 < paraphrase < near-copy <= 100%.")
+    queries = split_into_sentences(query_text)
+    if not queries:
+        raise ValueError("No analyzable text.")
+    if len(queries) > MAX_QUERY_SENTENCES:
+        raise ValueError(f"Too many sentences or text chunks (maximum {MAX_QUERY_SENTENCES}).")
+    refs, meta, exact_index = [], [], {}
+    truncated = False
     for doc in reference_docs:
-        doc_text = doc.get('text', '')
-        d_sentences = split_into_sentences(doc_text)
-        for s in d_sentences:
-            ref_sentences.append(s)
-            ref_map.append({
-                'doc_id': doc.get('id', 'unknown'),
-                'doc_name': doc.get('name', 'Unknown Source'),
-                'doc_type': doc.get('type', 'local'),
-                'url': doc.get('url', ''),
-                'sentence': s
-            })
+        for sentence in split_into_sentences(doc.get("text", "")):
+            if len(refs) >= MAX_REFERENCE_SENTENCES:
+                truncated = True
+                break
+            exact_index.setdefault(normalize(sentence), len(refs))
+            refs.append(sentence)
+            meta.append(doc)
+        if truncated:
+            break
 
-    if not ref_sentences:
-        # No reference documents provided
-        sentence_results = []
-        for idx, s in enumerate(query_sentences):
-            sentence_results.append({
-                'index': idx,
-                'text': s,
-                'similarity': 0.0,
-                'status': 'unique',
-                'matched_sentence': '',
-                'matched_source': '',
-                'matched_source_type': '',
-                'matched_url': ''
-            })
-        return {
-            'overall_score': 0,
-            'plagiarized_percent': 0,
-            'exact_match_percent': 0,
-            'paraphrased_percent': 0,
-            'unique_percent': 100,
-            'total_sentences': len(query_sentences),
-            'sentence_results': sentence_results,
-            'sources_summary': []
-        }
+    base = {"total_sentences": len(queries), "reference_count": len(reference_docs),
+            "reference_sentences": len(refs), "references_truncated": truncated,
+            "thresholds": {"near_copy": round(exact_threshold * 100, 2), "paraphrase": round(paraphrase_threshold * 100, 2), "lexical_fallback": round(fallback_threshold * 100, 2)}}
+    if not refs:
+        return {**base, "analysis_status": "insufficient_sources", "engine": "none",
+                "overall_score": None, "plagiarized_percent": None, "exact_match_percent": None,
+                "paraphrased_percent": None, "unique_percent": None,
+                "exact_count": 0, "paraphrase_count": 0, "unique_count": 0,
+                "sentence_results": [{"index": i, "text": s, "status": "unassessed",
+                                      "similarity": None, "match_kind": "unassessed",
+                                      "matched_sentence": "", "matched_source": "",
+                                      "matched_source_type": "", "matched_url": ""} for i, s in enumerate(queries)],
+                "sources_summary": []}
 
-    # Compute similarity matrix
-    sim_matrix = compute_sentence_similarity(query_sentences, ref_sentences)
-
-    sentence_results = []
-    sources_stats = {} # doc_name -> {matches: int, highest_sim: float, doc_type: str, url: str}
-
-    exact_count = 0
-    paraphrase_count = 0
-    unique_count = 0
-    total_sim_sum = 0.0
-
-    for idx, q_sent in enumerate(query_sentences):
-        row_sims = sim_matrix[idx]
-        best_ref_idx = int(np.argmax(row_sims))
-        best_sim_score = float(row_sims[best_ref_idx])
-
-        # Pre-pass check for exact normalized string matches across reference set
-        clean_q = re.sub(r'[^\w\s]', '', q_sent.lower()).strip()
-        if len(clean_q) > 8:
-            for r_i, ref_info in enumerate(ref_map):
-                clean_r = re.sub(r'[^\w\s]', '', ref_info['sentence'].lower()).strip()
-                if clean_q == clean_r:
-                    best_ref_idx = r_i
-                    best_sim_score = 1.0
-                    break
-
-        best_ref_info = ref_map[best_ref_idx]
-        sim_percentage = round(best_sim_score * 100, 1)
-
-        if best_sim_score >= exact_threshold:
-            status = 'exact'
-            exact_count += 1
-            total_sim_sum += best_sim_score
-        elif best_sim_score >= paraphrase_threshold:
-            status = 'paraphrased'
-            paraphrase_count += 1
-            total_sim_sum += best_sim_score
+    lex = compute_tfidf_similarity(queries, refs)
+    sem = compute_st_similarity(queries, refs) if use_semantic else None
+    engine = "hybrid" if sem is not None else "tfidf"
+    active_threshold = paraphrase_threshold if sem is not None else fallback_threshold
+    base["thresholds"]["active_similarity"] = round(active_threshold * 100, 2)
+    results, sources = [], {}
+    counts = {"exact": 0, "paraphrased": 0, "unique": 0}
+    words_total = sum(max(1, len(s.split())) for s in queries)
+    matched_words = 0
+    for i, sentence in enumerate(queries):
+        # Normalized exact text is distinct from a high semantic similarity.
+        idx = exact_index.get(normalize(sentence))
+        if idx is not None:
+            status, kind, best = "exact", "verbatim", 1.0
         else:
-            status = 'unique'
-            unique_count += 1
-
-        matched_source = best_ref_info['doc_name']
-        matched_url = best_ref_info.get('url', '')
-        matched_type = best_ref_info['doc_type']
-
-        if status != 'unique':
-            if matched_source not in sources_stats:
-                sources_stats[matched_source] = {
-                    'name': matched_source,
-                    'doc_type': matched_type,
-                    'url': matched_url,
-                    'match_count': 0,
-                    'highest_sim': 0.0,
-                    'total_sim': 0.0
-                }
-            sources_stats[matched_source]['match_count'] += 1
-            sources_stats[matched_source]['highest_sim'] = max(sources_stats[matched_source]['highest_sim'], sim_percentage)
-            sources_stats[matched_source]['total_sim'] += sim_percentage
-
-        sentence_results.append({
-            'index': idx,
-            'text': q_sent,
-            'similarity': sim_percentage,
-            'status': status,
-            'matched_sentence': best_ref_info['sentence'] if status != 'unique' else '',
-            'matched_source': matched_source if status != 'unique' else '',
-            'matched_source_type': matched_type if status != 'unique' else '',
-            'matched_url': matched_url if status != 'unique' else ''
-        })
-
-    total_sents = len(query_sentences)
-    plagiarized_count = exact_count + paraphrase_count
-    
-    exact_pct = round((exact_count / total_sents) * 100, 1)
-    paraphrase_pct = round((paraphrase_count / total_sents) * 100, 1)
-    unique_pct = round((unique_count / total_sents) * 100, 1)
-    plagiarized_pct = round((plagiarized_count / total_sents) * 100, 1)
-
-    # Calculate overall weighted similarity score
-    if plagiarized_count > 0:
-        overall_score = round((total_sim_sum / total_sents) * 100, 1)
-    else:
-        overall_score = 0.0
-
-    # Format sources summary list
-    sources_summary = []
-    for s_name, stats in sources_stats.items():
-        avg_sim = round(stats['total_sim'] / stats['match_count'], 1)
-        sources_summary.append({
-            'name': stats['name'],
-            'doc_type': stats['doc_type'],
-            'url': stats['url'],
-            'match_count': stats['match_count'],
-            'highest_sim': stats['highest_sim'],
-            'avg_sim': avg_sim
-        })
-    # Sort sources by match_count desc, then highest_sim desc
-    sources_summary.sort(key=lambda x: (x['match_count'], x['highest_sim']), reverse=True)
-
-    return {
-        'overall_score': overall_score,
-        'plagiarized_percent': plagiarized_pct,
-        'exact_match_percent': exact_pct,
-        'paraphrased_percent': paraphrase_pct,
-        'unique_percent': unique_pct,
-        'total_sentences': total_sents,
-        'exact_count': exact_count,
-        'paraphrase_count': paraphrase_count,
-        'unique_count': unique_count,
-        'sentence_results': sentence_results,
-        'sources_summary': sources_summary
-    }
+            idx = int(np.argmax(lex[i]))
+            if float(lex[i, idx]) >= exact_threshold:
+                status, kind, best = "exact", "near_copy", float(lex[i, idx])
+            else:
+                if sem is not None:
+                    # Separate semantic score from lexical evidence to preserve genuine paraphrases.
+                    idx = int(np.argmax(sem[i]))
+                    best = float(sem[i, idx])
+                    if best >= paraphrase_threshold:
+                        status, kind = "paraphrased", "semantic_similarity"
+                    else:
+                        idx = int(np.argmax(lex[i]))
+                        best = float(lex[i, idx])
+                        status, kind = ("paraphrased", "lexical_similarity") if best >= paraphrase_threshold else ("unique", "no_match")
+                else:
+                    best = float(lex[i, idx])
+                    status, kind = ("paraphrased", "lexical_similarity") if best >= active_threshold else ("unique", "no_match")
+        counts[status] += 1
+        doc = meta[idx]
+        matched = status != "unique"
+        score = round(100 * min(1.0, max(0.0, best)), 1)
+        result = {"index": i, "text": sentence, "status": status, "match_kind": kind,
+                  "similarity": score, "lexical_similarity": round(float(lex[i, idx]) * 100, 1),
+                  "semantic_similarity": round(float(sem[i, idx]) * 100, 1) if sem is not None else None,
+                  "matched_sentence": refs[idx] if matched else "",
+                  "matched_source": doc.get("name", "Unknown") if matched else "",
+                  "matched_source_type": doc.get("type", "local") if matched else "",
+                  "matched_url": doc.get("url", "") if matched else "",
+                  "source_coverage": doc.get("coverage", "full_document") if matched else ""}
+        results.append(result)
+        if matched:
+            matched_words += max(1, len(sentence.split()))
+            source_key = (doc.get("type", "local"), doc.get("id") or doc.get("url") or doc.get("name"))
+            item = sources.setdefault(source_key, {"name": result["matched_source"], "doc_type": result["matched_source_type"],
+                                                   "url": result["matched_url"], "coverage": result["source_coverage"],
+                                                   "match_count": 0, "highest_sim": 0.0, "total_sim": 0.0})
+            item["match_count"] += 1
+            item["highest_sim"] = max(item["highest_sim"], score)
+            item["total_sim"] += score
+    total = len(queries)
+    summary = []
+    for item in sources.values():
+        item["avg_sim"] = round(item.pop("total_sim") / item["match_count"], 1)
+        summary.append(item)
+    summary.sort(key=lambda x: (-x["match_count"], -x["highest_sim"], x["name"]))
+    flagged = round(100 * (counts["exact"] + counts["paraphrased"]) / total, 1)
+    return {**base, "analysis_status": "partial" if truncated else "compared", "engine": engine,
+            "overall_score": round(100 * matched_words / words_total, 1),
+            "plagiarized_percent": flagged,
+            "exact_match_percent": round(100 * counts["exact"] / total, 1),
+            "paraphrased_percent": round(100 * counts["paraphrased"] / total, 1),
+            "unique_percent": round(100 * counts["unique"] / total, 1),
+            "exact_count": counts["exact"], "paraphrase_count": counts["paraphrased"],
+            "unique_count": counts["unique"], "sentence_results": results, "sources_summary": summary}

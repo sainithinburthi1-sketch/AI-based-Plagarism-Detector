@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>VeriTextAI Similarity Report</title>
+<style>body{font:16px system-ui;color:#172033;max-width:900px;margin:2rem auto;padding:1rem}h1,h2{color:#312e81}article{border-left:4px solid #a5b4fc;padding:1rem;background:#f8fafc;margin:1rem 0;overflow-wrap:anywhere}small{color:#475569}a{color:#3730a3}</style>
+<h1>VeriTextAI Similarity Report</h1>
+<h2>{{ report.filename }}</h2>
+<p>{{ report.timestamp }} · {{ report.engine }} · {{ report.analysis_status }}</p>
+<p><strong>Detected text share:</strong> {{ 'Not assessed' if report.overall_score is none else (report.overall_score|string + '%') }}</p>
+<p>{{ report.reference_sentences }} reference chunks compared. {{ report.web_coverage.note }}</p>
+<p>{{ report.disclaimer }}</p>
+<h2>Sentence breakdown</h2>
+{% for item in report.sentence_results %}
+<article><strong>{{ item.match_kind|replace('_',' ')|title }} · {{ 'Not assessed' if item.similarity is none else (item.similarity|string + '%') }}</strong>
+<p>{{ item.text }}</p>
+{% if item.matched_sentence %}<small>Source: {{ item.matched_source }} ({{ item.source_coverage }})</small><p>{{ item.matched_sentence }}</p>{% if item.matched_url %}<a href="{{ item.matched_url }}" rel="noopener noreferrer">{{ item.matched_url }}</a>{% endif %}{% endif %}
+</article>
+{% endfor %}
+</html>

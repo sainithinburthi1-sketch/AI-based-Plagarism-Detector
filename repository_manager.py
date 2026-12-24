@@ -1,131 +1,144 @@
-import os
-import uuid
-import json
-import shutil
-from document_parser import extract_text_from_file
+"""Transactional, user-scoped persistence for SQLite and PostgreSQL."""
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
+
+from sqlalchemy import (JSON, Column, Float, ForeignKey, Integer, MetaData, String,
+                        Table, Text, create_engine, delete, event, func, insert, select)
+from sqlalchemy.exc import IntegrityError
+from werkzeug.security import generate_password_hash, check_password_hash
+
 from plagiarism_engine import split_into_sentences
 
-REPO_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'repository')
-META_FILE = os.path.join(REPO_DIR, 'metadata.json')
+metadata = MetaData()
+users = Table("users", metadata,
+              Column("id", String(32), primary_key=True),
+              Column("username", String(80), unique=True, nullable=False),
+              Column("password_hash", Text, nullable=False))
+documents = Table("documents", metadata,
+                  Column("id", String(32), primary_key=True),
+                  Column("user_id", String(32), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False),
+                  Column("filename", String(255), nullable=False),
+                  Column("text", Text, nullable=False),
+                  Column("word_count", Integer, nullable=False),
+                  Column("sentence_count", Integer, nullable=False),
+                  Column("size_bytes", Integer, nullable=False),
+                  Column("added_at", Float, nullable=False))
+scans = Table("scans", metadata,
+              Column("id", String(32), primary_key=True),
+              Column("user_id", String(32), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False),
+              Column("created_at", Float, nullable=False),
+              Column("result", JSON, nullable=False))
 
-def init_repository():
-    """Ensures repository directory exists."""
-    os.makedirs(REPO_DIR, exist_ok=True)
-    if not os.path.exists(META_FILE):
-        with open(META_FILE, 'w', encoding='utf-8') as f:
-            json.dump([], f, indent=2)
+MAX_DOCUMENTS = 40
+MAX_SCANS = 50
 
-def get_metadata():
-    """Loads metadata list of reference files."""
-    init_repository()
-    try:
-        with open(META_FILE, 'r', encoding='utf-8') as f:
-            return json.load(f)
-    except Exception:
-        return []
 
-def save_metadata(meta_list):
-    """Saves metadata list."""
-    init_repository()
-    with open(META_FILE, 'w', encoding='utf-8') as f:
-        json.dump(meta_list, f, indent=2)
+class Repository:
+    def __init__(self, url):
+        # Most hosted PostgreSQL services expose the postgres:// alias.
+        if url.startswith("postgres://"):
+            url = "postgresql+psycopg://" + url[len("postgres://"):]
+        elif url.startswith("postgresql://"):
+            url = "postgresql+psycopg://" + url[len("postgresql://"):]
+        self.engine = create_engine(url, pool_pre_ping=True)
+        if self.engine.dialect.name == "sqlite":
+            @event.listens_for(self.engine, "connect")
+            def sqlite_config(connection, _record):
+                cursor = connection.cursor()
+                cursor.execute("PRAGMA foreign_keys=ON")
+                cursor.execute("PRAGMA busy_timeout=5000")
+                cursor.execute("PRAGMA journal_mode=WAL")
+                cursor.close()
+        metadata.create_all(self.engine)
 
-def add_document_to_repo(file_obj_or_path, filename):
-    """
-    Saves a file into the local repository and indexes its content.
-    """
-    init_repository()
-    doc_id = str(uuid.uuid4())[:8]
-    clean_fname = re.sub(r'[^\w\.-]', '_', os.path.basename(filename or 'document'))
-    ext = os.path.splitext(clean_fname)[1].lower() or '.txt'
-    saved_filename = f"{doc_id}_{clean_fname}"
-    saved_filepath = os.path.join(REPO_DIR, saved_filename)
+    @staticmethod
+    def _doc_values(user_id, filename, text, size_bytes):
+        return dict(id=uuid4().hex, user_id=user_id, filename=filename[:255], text=text,
+                    word_count=len(text.split()), sentence_count=len(split_into_sentences(text)),
+                    size_bytes=size_bytes, added_at=datetime.now(timezone.utc).timestamp())
 
-    if isinstance(file_obj_or_path, str):
-        shutil.copy(file_obj_or_path, saved_filepath)
-        text_content = extract_text_from_file(saved_filepath, filename=clean_fname)
-    else:
-        if hasattr(file_obj_or_path, 'seek'):
-            file_obj_or_path.seek(0)
-        file_obj_or_path.save(saved_filepath)
-        text_content = extract_text_from_file(saved_filepath, filename=clean_fname)
+    def register(self, username, password):
+        uid = uuid4().hex
+        try:
+            with self.engine.begin() as conn:
+                conn.execute(insert(users).values(id=uid, username=username, password_hash=generate_password_hash(password)))
+                # Samples are copied into each private library so the demo works immediately.
+                for path in sorted((Path(__file__).parent / "sample_documents").glob("*.txt")):
+                    text = path.read_text(encoding="utf-8")
+                    conn.execute(insert(documents).values(**self._doc_values(uid, path.name, text, len(text.encode()))))
+        except IntegrityError:
+            return None
+        return uid
 
-    sentences = split_into_sentences(text_content)
-    word_count = len(text_content.split())
-    file_size = os.path.getsize(saved_filepath)
+    def authenticate(self, username, password):
+        with self.engine.connect() as conn:
+            user = conn.execute(select(users).where(users.c.username == username)).mappings().first()
+        if user and check_password_hash(user["password_hash"], password):
+            return dict(id=user["id"], username=user["username"])
+        return None
 
-    meta = get_metadata()
-    doc_entry = {
-        'id': doc_id,
-        'filename': filename,
-        'saved_filename': saved_filename,
-        'size_bytes': file_size,
-        'word_count': word_count,
-        'sentence_count': len(sentences),
-        'added_at': os.path.getmtime(saved_filepath)
-    }
-    meta.append(doc_entry)
-    save_metadata(meta)
-    return doc_entry
+    def has_user(self, uid):
+        with self.engine.connect() as conn:
+            return conn.execute(select(users.c.id).where(users.c.id == uid)).scalar_one_or_none() is not None
 
-def get_all_repository_documents():
-    """
-    Reads and extracts text from all repository files.
-    Returns list of dicts: [{'id': str, 'name': str, 'text': str, 'type': 'local'}]
-    """
-    init_repository()
-    meta = get_metadata()
-    docs = []
-    for entry in meta:
-        filepath = os.path.join(REPO_DIR, entry['saved_filename'])
-        if os.path.exists(filepath):
-            try:
-                text = extract_text_from_file(filepath, filename=entry['filename'])
-                if text:
-                    docs.append({
-                        'id': entry['id'],
-                        'name': entry['filename'],
-                        'text': text,
-                        'type': 'local',
-                        'url': ''
-                    })
-            except Exception as e:
-                print(f"[RepoManager] Error reading repo doc {entry['filename']}: {e}")
-    return docs
+    def add_document(self, uid, filename, text, size_bytes):
+        values = self._doc_values(uid, filename, text, size_bytes)
+        with self.engine.begin() as conn:
+            # Serialize quota modifications per user on PostgreSQL; SQLite serializes writes.
+            if self.engine.dialect.name == "postgresql":
+                conn.execute(select(users.c.id).where(users.c.id == uid).with_for_update()).first()
+            count = conn.execute(select(func.count()).select_from(documents).where(documents.c.user_id == uid)).scalar_one()
+            if count >= MAX_DOCUMENTS:
+                raise ValueError(f"Reference library is limited to {MAX_DOCUMENTS} documents.")
+            conn.execute(insert(documents).values(**values))
+        return {k: v for k, v in values.items() if k not in {"user_id", "text"}}
 
-def delete_document_from_repo(doc_id):
-    """Deletes a document from the repository by ID."""
-    init_repository()
-    meta = get_metadata()
-    new_meta = []
-    deleted = False
+    def list_documents(self, uid):
+        cols = [c for c in documents.c if c.name not in {"user_id", "text"}]
+        with self.engine.connect() as conn:
+            return [dict(row) for row in conn.execute(select(*cols).where(documents.c.user_id == uid)
+                    .order_by(documents.c.added_at)).mappings()]
 
-    for entry in meta:
-        if entry['id'] == doc_id:
-            filepath = os.path.join(REPO_DIR, entry['saved_filename'])
-            if os.path.exists(filepath):
-                try:
-                    os.remove(filepath)
-                except Exception:
-                    pass
-            deleted = True
-        else:
-            new_meta.append(entry)
+    def references(self, uid):
+        with self.engine.connect() as conn:
+            rows = conn.execute(select(documents.c.id, documents.c.filename, documents.c.text)
+                                .where(documents.c.user_id == uid).order_by(documents.c.added_at)).mappings()
+            return [{"id": row["id"], "name": row["filename"], "text": row["text"], "type": "local", "url": ""}
+                    for row in rows]
 
-    save_metadata(new_meta)
-    return deleted
+    def delete_document(self, uid, doc_id):
+        with self.engine.begin() as conn:
+            return bool(conn.execute(delete(documents).where(documents.c.id == doc_id, documents.c.user_id == uid)).rowcount)
 
-def get_repository_stats():
-    """Returns total files, total sentences, and size."""
-    meta = get_metadata()
-    total_files = len(meta)
-    total_words = sum(e.get('word_count', 0) for e in meta)
-    total_sentences = sum(e.get('sentence_count', 0) for e in meta)
-    total_bytes = sum(e.get('size_bytes', 0) for e in meta)
-    
-    return {
-        'total_files': total_files,
-        'total_words': total_words,
-        'total_sentences': total_sentences,
-        'total_size_mb': round(total_bytes / (1024 * 1024), 2)
-    }
+    def save_scan(self, uid, result):
+        with self.engine.begin() as conn:
+            if self.engine.dialect.name == "postgresql":
+                conn.execute(select(users.c.id).where(users.c.id == uid).with_for_update()).first()
+            conn.execute(insert(scans).values(id=result["scan_id"], user_id=uid,
+                          created_at=datetime.now(timezone.utc).timestamp(), result=result))
+            old = select(scans.c.id).where(scans.c.user_id == uid).order_by(scans.c.created_at.desc(), scans.c.id.desc()).offset(MAX_SCANS)
+            conn.execute(delete(scans).where(scans.c.id.in_(old)))
+
+    def get_scan(self, uid, scan_id):
+        with self.engine.connect() as conn:
+            return conn.execute(select(scans.c.result).where(scans.c.user_id == uid, scans.c.id == scan_id)).scalar_one_or_none()
+
+    def history(self, uid):
+        with self.engine.connect() as conn:
+            results = conn.execute(select(scans.c.result).where(scans.c.user_id == uid)
+                                   .order_by(scans.c.created_at.desc(), scans.c.id.desc())).scalars()
+            return [{**{key: res.get(key) for key in ("scan_id", "filename", "overall_score", "exact_match_percent",
+                    "paraphrased_percent", "unique_percent", "timestamp", "analysis_status", "engine")},
+                     "top_source": res["sources_summary"][0]["name"] if res["sources_summary"] else "None"}
+                    for res in results]
+
+    def clear_history(self, uid):
+        with self.engine.begin() as conn:
+            conn.execute(delete(scans).where(scans.c.user_id == uid))
+
+
+def stats(files):
+    return {"total_files": len(files), "total_words": sum(f["word_count"] for f in files),
+            "total_sentences": sum(f["sentence_count"] for f in files),
+            "total_size_mb": round(sum(f["size_bytes"] for f in files) / 1024 ** 2, 2)}

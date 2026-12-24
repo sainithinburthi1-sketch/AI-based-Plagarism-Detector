@@ -1,0 +1,17 @@
+services:
+  app:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      SECRET_KEY: ${SECRET_KEY:?Set a generated secret in .env}
+      APP_ENV: development
+      ALLOW_REGISTRATION: "1"
+      ENABLE_WEB_SEARCH: "1"
+      SEMANTIC_ENABLED: "1"
+    volumes:
+      - app-data:/app/data
+      - model-cache:/app/cache
+volumes:
+  app-data:
+  model-cache:

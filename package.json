@@ -1,0 +1,7 @@
+{
+  "name": "veritextai-ui-tests",
+  "version": "2.0.0",
+  "private": true,
+  "scripts": {"test": "node --test tests/frontend.test.cjs"},
+  "devDependencies": {"jsdom": "31.3.0"}
+}

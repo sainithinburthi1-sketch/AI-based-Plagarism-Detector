@@ -93,3 +93,8 @@ config.secret.py
 # ---- Documentation Build ----
 docs/_build/
 site/
+
+# Evaluation data downloaded separately (do not redistribute corpus)
+evaluation/*.parquet
+evaluation/*.csv
+node_modules/

@@ -1,0 +1,29 @@
+name: VeriTextAI tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      SEMANTIC_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements-core.txt
+            requirements-dev.txt
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m pytest -q
+      - run: python -m compileall -q app.py document_parser.py plagiarism_engine.py repository_manager.py reports.py web_searcher.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: node --check static/js/main.js
+      - run: npm ci --ignore-scripts
+      - run: npm test

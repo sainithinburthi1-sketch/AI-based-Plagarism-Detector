@@ -1,157 +1,144 @@
+"""Bounded, opt-in external search. All fetched destinations are public HTTPS."""
+import ipaddress
+import logging
 import re
-import urllib.parse
-import requests
+import socket
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import urljoin, urlsplit, urlunsplit
+
+import urllib3
+from bs4 import BeautifulSoup
+
 from plagiarism_engine import split_into_sentences
 
-# Headers for HTTP requests to mimic browser
-HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
-    'Accept-Language': 'en-US,en;q=0.5'
-}
+LOG = logging.getLogger(__name__)
+MAX_RESPONSE_BYTES = 256 * 1024
+MAX_PAGE_CHARS = 12_000
 
-def extract_search_queries(text, max_queries=5):
-    """
-    Extracts the most distinctive sentences/phrases from input text to search on the web.
-    """
-    sentences = split_into_sentences(text)
-    if not sentences:
+
+def extract_search_queries(text, max_queries=4):
+    candidates = [s for s in split_into_sentences(text) if len(s.split()) >= 6]
+    if not candidates:
         return []
-    
-    # Filter for long, unique sentences (> 6 words)
-    long_sents = [s for s in sentences if len(s.split()) >= 6]
-    if not long_sents:
-        long_sents = sentences
-        
-    # Select distinct sentences spread across the document
-    if len(long_sents) <= max_queries:
-        selected = long_sents
-    else:
-        step = len(long_sents) / max_queries
-        selected = [long_sents[int(i * step)] for i in range(max_queries)]
-        
-    # Clean quotes for search queries
+    count = min(len(candidates), max_queries)
+    picked = [candidates[int(i * len(candidates) / count)] for i in range(count)]
     queries = []
-    for s in selected:
-        # Take a clean sub-phrase of 7-12 words
-        words = re.sub(r'[^\w\s]', '', s).split()
+    for sentence in picked:
+        words = re.findall(r"\w+", sentence)[:12]
         if len(words) >= 6:
-            query = '"' + " ".join(words[:12]) + '"'
-            queries.append(query)
-        elif len(words) >= 3:
-            query = " ".join(words)
-            queries.append(query)
-    return list(dict.fromkeys(queries)) # unique queries
+            queries.append('"' + " ".join(words) + '"')
+    return list(dict.fromkeys(queries))
 
-def search_duckduckgo(query, max_results=3):
-    """Executes search via duckduckgo_search or HTML fallback."""
-    results = []
-    try:
-        from duckduckgo_search import DDGS
-        with DDGS() as ddgs:
-            ddg_results = list(ddgs.text(query, max_results=max_results))
-            for item in ddg_results:
-                url = item.get('href') or item.get('link')
-                title = item.get('title', 'Web Page')
-                snippet = item.get('body') or item.get('snippet', '')
-                if url:
-                    results.append({'url': url, 'title': title, 'snippet': snippet})
-    except Exception as e:
-        print(f"[WebSearch] DDGS library search note: {e}. Trying HTML search fallback.")
-        # Fallback to DuckDuckGo HTML scraping
-        try:
-            from bs4 import BeautifulSoup
-            search_url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(query)}"
-            resp = requests.get(search_url, headers=HEADERS, timeout=5)
-            if resp.status_code == 200:
-                soup = BeautifulSoup(resp.text, 'html.parser')
-                links = soup.find_all('a', class_='result__url', limit=max_results)
-                snippets = soup.find_all('a', class_='result__snippet', limit=max_results)
-                titles = soup.find_all('a', class_='result__a', limit=max_results)
-                for i in range(len(links)):
-                    raw_url = links[i].get('href', '')
-                    title = titles[i].get_text(strip=True) if i < len(titles) else 'Web Page'
-                    snippet = snippets[i].get_text(strip=True) if i < len(snippets) else ''
-                    if raw_url:
-                        results.append({'url': raw_url, 'title': title, 'snippet': snippet})
-        except Exception as e2:
-            print(f"[WebSearch] HTML Search fallback note: {e2}")
-    return results
+
+def validate_https_url(url):
+    """Resolve and reject nonpublic IPs; return pinned endpoint and canonical URL."""
+    if not isinstance(url, str) or len(url) > 2048 or any(ord(c) <= 32 for c in url):
+        raise ValueError("Invalid URL")
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.port not in (None, 443):
+        raise ValueError("Only public HTTPS on port 443 is allowed")
+    host = parsed.hostname.encode("idna").decode("ascii")
+    addresses = {item[4][0] for item in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)}
+    if not addresses or any(not ipaddress.ip_address(ip).is_global for ip in addresses):
+        raise ValueError("Nonpublic destination")
+    # Connect to the validated IP, not a second DNS lookup. Certificate validation uses host.
+    target = sorted(addresses)[0]
+    path = urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
+    return host, target, path
+
 
 def fetch_webpage_content(url):
-    """Scrapes clean text content from a web page URL."""
-    try:
-        resp = requests.get(url, headers=HEADERS, timeout=5)
-        if resp.status_code == 200:
-            try:
-                from bs4 import BeautifulSoup
-                soup = BeautifulSoup(resp.text, 'html.parser')
-                for element in soup(["script", "style", "nav", "header", "footer", "aside"]):
-                    element.extract()
-                text = soup.get_text(separator=' ')
-            except Exception:
-                # Basic regex fallback if bs4 not loaded yet
-                text = re.sub(r'<[^>]+>', ' ', resp.text)
-
-            clean = re.sub(r'\s+', ' ', text).strip()
-            return clean[:8000] # limit to 8k chars for performance
-    except Exception as e:
-        print(f"[WebSearch] Failed to fetch URL {url}: {e}")
+    for _ in range(3):
+        pool = response = None
+        try:
+            host, ip, path = validate_https_url(url)
+            pool = urllib3.HTTPSConnectionPool(ip, port=443, server_hostname=host,
+                       assert_hostname=host, cert_reqs="CERT_REQUIRED", maxsize=1)
+            response = pool.request("GET", path, headers={"Host": host, "User-Agent": "VeriTextAI/2.0",
+                                    "Accept": "text/html", "Accept-Encoding": "identity"},
+                                    timeout=urllib3.Timeout(connect=3, read=4, total=7),
+                                    retries=False, redirect=False, preload_content=False)
+            if response.status in (301, 302, 303, 307, 308):
+                location = response.headers.get("Location")
+                if not location:
+                    return ""
+                url = urljoin(url, location)
+                continue  # Resolve and validate each redirect independently.
+            content_type = response.headers.get("Content-Type", "").lower()
+            if response.status != 200 or "text/html" not in content_type:
+                return ""
+            if response.headers.get("Content-Encoding", "identity").lower() not in ("", "identity"):
+                return ""
+            data = response.read(MAX_RESPONSE_BYTES + 1, decode_content=False)
+            if len(data) > MAX_RESPONSE_BYTES:
+                return ""
+            soup = BeautifulSoup(data, "html.parser")
+            for element in soup(["script", "style", "nav", "header", "footer", "aside", "form"]):
+                element.decompose()
+            main = soup.select_one("main, article") or soup
+            return re.sub(r"\s+", " ", main.get_text(separator=" ")).strip()[:MAX_PAGE_CHARS]
+        except (ValueError, OSError, urllib3.exceptions.HTTPError):
+            return ""
+        finally:
+            if response is not None:
+                response.close()
+            if pool is not None:
+                pool.close()
     return ""
 
+
+def search_duckduckgo(query, max_results=3):
+    from ddgs import DDGS
+    return list(DDGS(timeout=5).text(query, max_results=max_results, backend="duckduckgo"))
+
+
+def _safe_result_url(url):
+    # UI links also only expose ordinary HTTPS URLs, never arbitrary schemes.
+    try:
+        if not isinstance(url, str) or len(url) > 2048 or any(ord(c) <= 32 for c in url):
+            return False
+        parsed = urlsplit(url)
+        return parsed.scheme == "https" and bool(parsed.hostname) and not parsed.username and not parsed.password and parsed.port in (None, 443)
+    except (TypeError, ValueError):
+        return False
+
+
 def search_online_sources(query_text, max_queries=4, max_pages=6):
-    """
-    Main function to perform online plagiarism search for a query document text.
-    Returns list of reference doc dicts: [{'id': str, 'name': str, 'text': str, 'type': 'web', 'url': str}]
-    """
-    queries = extract_search_queries(query_text, max_queries=max_queries)
-    if not queries:
-        return []
-
-    print(f"[WebSearch] Executing {len(queries)} search queries for online plagiarism check...")
-    found_urls = {} # url -> {title: str, snippet: str}
-
-    for q in queries:
-        items = search_duckduckgo(q, max_results=3)
+    queries = extract_search_queries(query_text, max_queries)
+    found, failures = {}, 0
+    for query in queries:
+        try:
+            items = search_duckduckgo(query, max_results=3)
+        except Exception:
+            failures += 1
+            continue
         for item in items:
-            url = item['url']
-            if url not in found_urls and not url.endswith(('.pdf', '.docx', '.zip')):
-                found_urls[url] = item
-            if len(found_urls) >= max_pages:
-                break
-        if len(found_urls) >= max_pages:
+            url = item.get("href") or item.get("url")
+            if url and _safe_result_url(url):
+                found.setdefault(url, item)
+                if len(found) >= max_pages:
+                    break
+        if len(found) >= max_pages:
             break
-
-    if not found_urls:
-        print("[WebSearch] No online URLs returned from search.")
-        return []
-
-    # Fetch webpage text in parallel threads
-    web_docs = []
-    with ThreadPoolExecutor(max_workers=5) as executor:
-        future_to_url = {executor.submit(fetch_webpage_content, url): meta for url, meta in found_urls.items()}
-        for future in as_completed(future_to_url):
-            meta = future_to_url[future]
-            content = future.result()
-            if content and len(content.split()) >= 20:
-                domain = urllib.parse.urlparse(meta['url']).netloc or meta['title']
-                web_docs.append({
-                    'id': meta['url'],
-                    'name': f"{meta['title']} ({domain})",
-                    'text': content,
-                    'type': 'web',
-                    'url': meta['url']
-                })
-            elif meta['snippet']:
-                domain = urllib.parse.urlparse(meta['url']).netloc or meta['title']
-                web_docs.append({
-                    'id': meta['url'],
-                    'name': f"{meta['title']} ({domain})",
-                    'text': meta['snippet'],
-                    'type': 'web',
-                    'url': meta['url']
-                })
-
-    print(f"[WebSearch] Successfully retrieved {len(web_docs)} web reference pages.")
-    return web_docs
+    docs = []
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        pending = {executor.submit(fetch_webpage_content, url): url for url in found}
+        for future in as_completed(pending):
+            url = pending[future]
+            item = found[url]
+            try:
+                content = future.result()
+            except Exception:
+                content = ""
+            coverage = "page_excerpt"
+            if not content or len(content.split()) < 20:
+                content = item.get("body") or item.get("snippet") or ""
+                coverage = "search_snippet"
+            if content:
+                docs.append({"id": url, "name": str(item.get("title") or urlsplit(url).hostname)[:250], "text": content[:MAX_PAGE_CHARS],
+                             "type": "web", "url": url, "coverage": coverage})
+    docs.sort(key=lambda doc: doc["url"])
+    return docs, {"status": "limited" if docs else "unavailable", "queries": len(queries),
+                  "query_failures": failures, "pages": len(docs),
+                  "snippets": sum(d["coverage"] == "search_snippet" for d in docs),
+                  "note": "Web search covers selected phrases and page excerpts, not the entire internet."}

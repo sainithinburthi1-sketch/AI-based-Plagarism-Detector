@@ -1052,3 +1052,19 @@ textarea:focus {
         grid-template-columns: 1fr;
     }
 }
+
+/* Private workspace and transparent analysis states */
+.auth-page { min-height:100vh;display:grid;place-items:center;padding:24px }
+.auth-card { width:min(440px,100%);padding:36px;display:grid;gap:18px }
+.auth-card h1 { font-size:2rem;line-height:1.2 }
+.auth-card form { display:grid;gap:10px }
+.auth-card form input:not([type=hidden]) { width:100%;padding:12px 14px;background:var(--bg-primary);color:var(--text-primary);border:1px solid var(--border-color);border-radius:8px;font:inherit }
+.auth-card a { color:var(--primary-violet) }
+.auth-card small,.auth-card p { color:var(--text-secondary) }
+.auth-card .auth-error { color:var(--danger-red);font-weight:600 }
+.notice { padding:18px 22px;font-size:.9rem;line-height:1.65;color:var(--text-secondary) }
+.sent-highlight:is(button) { border:0;font:inherit;text-align:left;cursor:pointer }
+.sent-highlight.unassessed { color:var(--text-secondary);border-bottom:1px dashed var(--text-muted) }
+:focus-visible { outline:2px solid var(--primary-violet);outline-offset:3px }
+.nav-actions { display:flex;align-items:center;gap:10px;flex-wrap:wrap }
+@media (max-width:800px) { .nav-actions { justify-content:flex-end }.auth-card { padding:24px } }

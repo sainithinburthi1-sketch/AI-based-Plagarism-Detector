@@ -2,6 +2,7 @@
 <html lang="en" data-theme="dark">
 <head>
     <meta charset="UTF-8">
+    <meta name="csrf-token" content="{{ csrf_token() }}">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>AI Plagiarism Detector | Semantic Similarity & Online Checker</title>
     <meta name="description" content="AI-powered plagiarism detection system using Sentence-Transformers and deep semantic similarity. Compare documents locally and online.">
@@ -45,6 +46,8 @@
             </nav>
 
             <div class="nav-actions">
+                <span class="badge-tag">{{ username }}</span>
+                <form method="post" action="{{ url_for('logout') }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn btn-secondary btn-sm" type="submit">Sign out</button></form>
                 <button id="theme-toggle" class="icon-btn" title="Toggle Light/Dark Theme">
                     <i class="fa-solid fa-moon"></i>
                 </button>
@@ -57,7 +60,7 @@
         <section id="checker-tab" class="tab-pane active">
             <div class="hero-banner">
                 <h1>AI-Powered <span class="gradient-text">Plagiarism Detection</span></h1>
-                <p>Analyze text documents with deep Sentence-Transformers semantic embeddings. Detect exact copies, paraphrasing, and online web matches with sentence-level precision.</p>
+                <p>Compare documents with lexical and semantic similarity. Review potential matches against available sources; scores are not proof of plagiarism.</p>
             </div>
 
             <div class="checker-container">
@@ -76,14 +79,14 @@
 
                     <!-- File Upload Dropzone -->
                     <div id="dropzone-area" class="dropzone">
-                        <input type="file" id="file-input" accept=".txt,.pdf,.docx,.doc" class="hidden-input">
+                        <input type="file" id="file-input" accept=".txt,.pdf,.docx" class="hidden-input">
                         <div class="dropzone-content">
                             <div class="dropzone-icon">
                                 <i class="fa-solid fa-file-arrow-up"></i>
                             </div>
                             <h3>Drag & Drop your document here</h3>
                             <p>Supports <strong>.TXT</strong>, <strong>.PDF</strong>, and <strong>.DOCX</strong> files (Up to 16 MB)</p>
-                            <button class="btn btn-secondary" onclick="document.getElementById('file-input').click()">
+                            <button class="btn btn-secondary" id="btn-browse-file">
                                 <i class="fa-solid fa-folder-open"></i> Browse File
                             </button>
                         </div>
@@ -103,7 +106,7 @@
 
                     <!-- Direct Textarea Container -->
                     <div id="text-area-container" class="text-area-container hidden">
-                        <textarea id="text-input" placeholder="Paste your essay, article, or research paper content here to scan for plagiarism..." rows="12"></textarea>
+                        <textarea id="text-input" maxlength="50000" aria-label="Text to compare" placeholder="Paste your essay, article, or research paper content here to scan for plagiarism..." rows="12"></textarea>
                         <div class="text-stats">
                             <span id="word-count-badge"><i class="fa-solid fa-font"></i> 0 words</span>
                             <span id="char-count-badge"><i class="fa-solid fa-text-height"></i> 0 chars</span>
@@ -114,7 +117,7 @@
                 <!-- Right Config & Control Panel -->
                 <div class="config-panel card-glass">
                     <h2><i class="fa-solid fa-sliders"></i> Search & AI Settings</h2>
-                    <p class="section-desc">Customize plagiarism search sources and AI similarity sensitivity thresholds.</p>
+                    <p class="section-desc">Choose sources and similarity thresholds. Your scans and references are stored in your private account; scans can be cleared from History.</p>
 
                     <div class="config-group">
                         <label class="config-label">Search Sources</label>
@@ -129,21 +132,21 @@
                         </label>
 
                         <label class="toggle-option">
-                            <input type="checkbox" id="chk-web" checked>
+                            <input type="checkbox" id="chk-web" {% if not web_available %}disabled{% endif %}>
                             <span class="toggle-slider"></span>
                             <div class="toggle-text">
                                 <strong><i class="fa-solid fa-globe"></i> Web & Online Search</strong>
-                                <small>Real-time internet web search for online article matches</small>
+                                <small>Optional: sends selected phrases from your document to a third-party search service.</small>
                             </div>
                         </label>
                     </div>
 
                     <div class="config-group">
                         <div class="range-header">
-                            <label class="config-label">Paraphrase Sensitivity Threshold</label>
-                            <span id="paraphrase-val" class="range-value">68%</span>
+                            <label class="config-label">Possible paraphrase threshold</label>
+                            <span id="paraphrase-val" class="range-value">74%</span>
                         </div>
-                        <input type="range" id="range-paraphrase" min="50" max="85" value="68" class="custom-range">
+                        <input type="range" id="range-paraphrase" min="40" max="85" value="74" class="custom-range">
                         <div class="range-labels">
                             <span>More Sensitive</span>
                             <span>Standard</span>
@@ -153,12 +156,13 @@
 
                     <div class="config-group">
                         <div class="range-header">
-                            <label class="config-label">Exact Match Threshold</label>
+                            <label class="config-label">Near-copy lexical threshold</label>
                             <span id="exact-val" class="range-value">88%</span>
                         </div>
                         <input type="range" id="range-exact" min="80" max="98" value="88" class="custom-range">
                     </div>
 
+                    <div class="config-group"><div class="range-header"><label class="config-label" for="range-fallback">Lexical fallback threshold</label><span id="fallback-val" class="range-value">40%</span></div><input type="range" id="range-fallback" min="20" max="75" value="40" class="custom-range"><small>Used only when semantic analysis is unavailable.</small></div>
                     <div class="sample-actions">
                         <button id="btn-load-sample" class="btn btn-outline btn-sm">
                             <i class="fa-solid fa-flask"></i> Load Sample Text
@@ -166,7 +170,7 @@
                     </div>
 
                     <button id="btn-run-check" class="btn btn-primary btn-lg btn-block">
-                        <i class="fa-solid fa-shield-cat"></i> Check for Plagiarism
+                        <i class="fa-solid fa-shield-cat"></i> Check similarity
                     </button>
                 </div>
             </div>
@@ -177,7 +181,7 @@
             <div id="loading-overlay" class="loading-state hidden">
                 <div class="spinner-glow"></div>
                 <h2 id="loading-status-text">Analyzing Document...</h2>
-                <p>Generating sentence embeddings with Sentence-Transformers & checking web sources.</p>
+                <p>Comparing the selected sources. The first semantic scan may take longer.</p>
                 <div class="progress-bar-container">
                     <div class="progress-bar-fill"></div>
                 </div>
@@ -188,20 +192,22 @@
                 <div class="results-header card-glass">
                     <div class="doc-summary-meta">
                         <h2 id="res-doc-filename"><i class="fa-solid fa-file-contract"></i> Document Analysis Results</h2>
-                        <span id="res-doc-timestamp" class="badge-tag">Scanned 2 mins ago</span>
-                        <span id="res-doc-speed" class="badge-tag"><i class="fa-bolt"></i> 1.2s</span>
+                        <span id="res-doc-timestamp" class="badge-tag">—</span>
+                        <span id="res-doc-speed" class="badge-tag"><i class="fa-bolt"></i> —</span>
                     </div>
 
                     <div class="header-actions">
                         <button id="btn-export-report" class="btn btn-secondary">
-                            <i class="fa-solid fa-download"></i> Download Report (HTML)
+                            <i class="fa-solid fa-download"></i> Download HTML
                         </button>
+                        <button id="btn-export-pdf" class="btn btn-secondary"><i class="fa-solid fa-file-pdf"></i> Download PDF</button>
                         <button id="btn-new-scan" class="btn btn-primary">
                             <i class="fa-solid fa-plus"></i> New Scan
                         </button>
                     </div>
                 </div>
 
+                <div id="analysis-notice" class="notice card-glass" role="status"></div>
                 <!-- KPI Metric Cards Grid -->
                 <div class="metrics-grid">
                     <!-- Gauge Card -->
@@ -213,7 +219,7 @@
                             </svg>
                             <div class="gauge-center">
                                 <span id="res-score-overall" class="gauge-num">0%</span>
-                                <span class="gauge-label">Plagiarism Score</span>
+                                <span class="gauge-label">Detected text share</span>
                             </div>
                         </div>
                     </div>
@@ -222,7 +228,7 @@
                         <div class="metric-icon"><i class="fa-solid fa-copy"></i></div>
                         <div class="metric-info">
                             <span id="res-exact-pct" class="metric-value">0%</span>
-                            <span class="metric-title">Exact Copy Matches</span>
+                            <span class="metric-title">Verbatim / near-copy</span>
                             <small id="res-exact-count">0 sentences</small>
                         </div>
                     </div>
@@ -231,7 +237,7 @@
                         <div class="metric-icon"><i class="fa-solid fa-wand-magic-sparkles"></i></div>
                         <div class="metric-info">
                             <span id="res-para-pct" class="metric-value">0%</span>
-                            <span class="metric-title">Paraphrased Text</span>
+                            <span class="metric-title">Possible similarity</span>
                             <small id="res-para-count">0 sentences</small>
                         </div>
                     </div>
@@ -240,7 +246,7 @@
                         <div class="metric-icon"><i class="fa-solid fa-circle-check"></i></div>
                         <div class="metric-info">
                             <span id="res-unique-pct" class="metric-value">100%</span>
-                            <span class="metric-title">Unique Content</span>
+                            <span class="metric-title">No detected match</span>
                             <small id="res-unique-count">0 sentences</small>
                         </div>
                     </div>
@@ -253,9 +259,9 @@
                         <div class="panel-header">
                             <h3><i class="fa-solid fa-highlighter"></i> Sentence-by-Sentence Breakdown</h3>
                             <div class="legend">
-                                <span class="legend-item exact"><span class="dot"></span> Exact (≥88%)</span>
-                                <span class="legend-item paraphrased"><span class="dot"></span> Paraphrased (68-87%)</span>
-                                <span class="legend-item unique"><span class="dot"></span> Unique</span>
+                                <span class="legend-item exact" id="legend-exact">Verbatim / near-copy</span>
+                                <span class="legend-item paraphrased" id="legend-para">Possible similarity</span>
+                                <span class="legend-item unique"><span class="dot"></span> No detected match</span>
                             </div>
                         </div>
                         <p class="click-hint"><i class="fa-solid fa-circle-info"></i> Click any highlighted sentence below to inspect side-by-side source matching details.</p>
@@ -286,7 +292,7 @@
                     <h2><i class="fa-solid fa-box-archive"></i> Reference Document Library</h2>
                     <p>Upload reference papers, textbooks, and past student essays to check new documents against your local private repository.</p>
                 </div>
-                <button id="btn-upload-repo" class="btn btn-primary" onclick="document.getElementById('repo-file-input').click()">
+                <button id="btn-upload-repo" class="btn btn-primary">
                     <i class="fa-solid fa-plus"></i> Add Reference Document
                 </button>
                 <input type="file" id="repo-file-input" accept=".txt,.pdf,.docx" class="hidden-input">
@@ -355,12 +361,12 @@
                         <tr>
                             <th>Scan ID</th>
                             <th>Document Name</th>
-                            <th>Plagiarism %</th>
-                            <th>Exact Match %</th>
+                            <th>Detected text share</th>
+                            <th>Text match %</th>
                             <th>Paraphrased %</th>
-                            <th>Unique %</th>
+                            <th>No detected match %</th>
                             <th>Top Source</th>
-                            <th>Date & Time</th>
+                            <th>Date & Time</th><th>Report</th>
                         </tr>
                     </thead>
                     <tbody id="history-table-body">
@@ -372,11 +378,11 @@
     </main>
 
     <!-- Side-by-Side Comparison Inspector Modal -->
-    <div id="inspector-modal" class="modal-backdrop hidden">
+    <div id="inspector-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Sentence comparison">
         <div class="modal-card card-glass">
             <div class="modal-header">
                 <h3><i class="fa-solid fa-code-compare"></i> Side-by-Side Sentence Match Inspector</h3>
-                <button id="btn-close-modal" class="icon-btn"><i class="fa-solid fa-xmark"></i></button>
+                <button id="btn-close-modal" class="icon-btn" aria-label="Close comparison"><i class="fa-solid fa-xmark"></i></button>
             </div>
             <div class="modal-body">
                 <div class="comparison-grid">
@@ -393,7 +399,7 @@
                         <p id="modal-source-text" class="compare-text">Source sentence here...</p>
                         <div class="source-link-info">
                             <i class="fa-solid fa-link"></i> Source: <strong id="modal-source-name">Source Name</strong>
-                            <a id="modal-source-url" href="#" target="_blank" class="external-link hidden"><i class="fa-solid fa-up-right-from-square"></i> Visit Website</a>
+                            <a id="modal-source-url" href="#" target="_blank" rel="noopener noreferrer" class="external-link hidden"><i class="fa-solid fa-up-right-from-square"></i> Visit Website</a>
                         </div>
                     </div>
                 </div>

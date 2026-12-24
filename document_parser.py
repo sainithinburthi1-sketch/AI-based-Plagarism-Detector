@@ -1,116 +1,104 @@
+"""Bounded document extraction. Only TXT, PDF and Office Open XML are accepted."""
+import io
 import os
 import re
+import zipfile
+from pathlib import Path
 
-def parse_txt(file_path_or_stream):
-    """Parses text from a .txt file path or file-like object with encoding fallbacks."""
-    if isinstance(file_path_or_stream, str):
-        encodings = ['utf-8', 'utf-8-sig', 'latin-1', 'cp1252']
-        for enc in encodings:
-            try:
-                with open(file_path_or_stream, 'r', encoding=enc) as f:
-                    return f.read()
-            except UnicodeDecodeError:
-                continue
-            except Exception as e:
-                raise ValueError(f"Error reading .txt file: {str(e)}")
-        raise ValueError("Could not decode .txt file with supported encodings.")
-    else:
-        # File stream (e.g., Flask request.files stream)
-        if hasattr(file_path_or_stream, 'seek'):
-            file_path_or_stream.seek(0)
-        content = file_path_or_stream.read()
-        if hasattr(file_path_or_stream, 'seek'):
-            file_path_or_stream.seek(0)
-        encodings = ['utf-8', 'utf-8-sig', 'latin-1', 'cp1252']
-        for enc in encodings:
-            try:
-                return content.decode(enc)
-            except UnicodeDecodeError:
-                continue
-        return content.decode('utf-8', errors='ignore')
+MAX_UPLOAD_BYTES = 16 * 1024 * 1024
+MAX_TEXT_CHARS = 50_000
+MAX_PDF_PAGES = 100
+MAX_DOCX_EXPANDED = 32 * 1024 * 1024
+ALLOWED_EXTENSIONS = {".txt", ".pdf", ".docx"}
 
-def parse_pdf(file_path_or_stream):
-    """Extracts text from a PDF file using pypdf/PyPDF2."""
-    extracted_text = []
-    try:
-        import pypdf
-        reader = pypdf.PdfReader(file_path_or_stream)
-        for page in reader.pages:
-            t = page.extract_text()
-            if t:
-                extracted_text.append(t)
-    except Exception as e1:
-        try:
-            import PyPDF2
-            reader = PyPDF2.PdfReader(file_path_or_stream)
-            for page in reader.pages:
-                t = page.extract_text()
-                if t:
-                    extracted_text.append(t)
-        except Exception as e2:
-            raise ValueError(f"Failed to parse PDF file: {str(e1)} / {str(e2)}")
-
-    full_text = "\n".join(extracted_text).strip()
-    if not full_text:
-        raise ValueError("PDF file appears to be empty or contains scanned images without extractable text.")
-    return full_text
-
-def parse_docx(file_path_or_stream):
-    """Extracts text from a Word .docx file using python-docx."""
-    try:
-        import docx
-        doc = docx.Document(file_path_or_stream)
-        full_text = []
-        for p in doc.paragraphs:
-            if p.text.strip():
-                full_text.append(p.text.strip())
-        # Also extract table contents if any
-        for table in doc.tables:
-            for row in table.rows:
-                row_txt = " | ".join([cell.text.strip() for cell in row.cells if cell.text.strip()])
-                if row_txt:
-                    full_text.append(row_txt)
-        return "\n".join(full_text).strip()
-    except Exception as e:
-        raise ValueError(f"Failed to parse .docx file: {str(e)}")
-
-def extract_text_from_file(file_obj, filename=None):
-    """
-    Main entry point for extracting text from uploaded file object or file path.
-    :param file_obj: file path (str) or Werkzeug FileStorage / File-like stream
-    :param filename: string filename (used if file_obj is a stream)
-    :return: cleaned extracted text string
-    """
-    if isinstance(file_obj, str):
-        fname = filename or file_obj
-        ext = os.path.splitext(fname)[1].lower()
-        if ext == '.txt':
-            return clean_text(parse_txt(file_obj))
-        elif ext == '.pdf':
-            return clean_text(parse_pdf(file_obj))
-        elif ext in ['.docx', '.doc']:
-            return clean_text(parse_docx(file_obj))
-        else:
-            # Fallback try plain text
-            return clean_text(parse_txt(file_obj))
-    else:
-        fname = filename or getattr(file_obj, 'filename', '')
-        ext = os.path.splitext(fname)[1].lower()
-        if ext == '.txt':
-            return clean_text(parse_txt(file_obj))
-        elif ext == '.pdf':
-            return clean_text(parse_pdf(file_obj))
-        elif ext in ['.docx', '.doc']:
-            return clean_text(parse_docx(file_obj))
-        else:
-            return clean_text(parse_txt(file_obj))
 
 def clean_text(text):
-    """Normalizes whitespace and cleans extracted text."""
+    return re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]+", " ", text.replace("\r\n", "\n").replace("\r", "\n"))).strip()
+
+
+def validate_text(text):
+    if not isinstance(text, str):
+        raise ValueError("Text must be a string.")
+    text = clean_text(text)
     if not text:
-        return ""
-    # Normalize multiple line breaks and spaces
-    text = re.sub(r'\r\n|\r', '\n', text)
-    text = re.sub(r'[ \t]+', ' ', text)
-    text = re.sub(r'\n{3,}', '\n\n', text)
-    return text.strip()
+        raise ValueError("The document has no readable text.")
+    if len(text) > MAX_TEXT_CHARS:
+        raise ValueError(f"Document text exceeds {MAX_TEXT_CHARS:,} characters. Split it into smaller sections.")
+    if "\x00" in text:
+        raise ValueError("Binary data is not a supported text document.")
+    return text
+
+
+def _read(file_obj):
+    if isinstance(file_obj, (str, os.PathLike)):
+        with open(file_obj, "rb") as f:
+            data = f.read(MAX_UPLOAD_BYTES + 1)
+    else:
+        file_obj.seek(0)
+        data = file_obj.read(MAX_UPLOAD_BYTES + 1)
+        file_obj.seek(0)
+    if not data or len(data) > MAX_UPLOAD_BYTES:
+        raise ValueError("File is empty or exceeds the 16 MB upload limit.")
+    return data
+
+
+def parse_txt(data):
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("cp1252")
+
+
+def parse_pdf(data):
+    from pypdf import PdfReader
+    if not data.startswith(b"%PDF-"):
+        raise ValueError("The file is not a valid PDF.")
+    reader = PdfReader(io.BytesIO(data))
+    if reader.is_encrypted:
+        raise ValueError("Password-protected PDF files are not supported.")
+    if len(reader.pages) > MAX_PDF_PAGES:
+        raise ValueError(f"PDF exceeds the {MAX_PDF_PAGES}-page limit.")
+    parts, size = [], 0
+    for page in reader.pages:
+        text = page.extract_text() or ""
+        size += len(text)
+        if size > MAX_TEXT_CHARS:
+            raise ValueError("Extracted PDF text is too long. Split the document.")
+        parts.append(text)
+    text = "\n".join(parts)
+    if not text.strip():
+        raise ValueError("This PDF has no selectable text. Run OCR first and upload the text-based PDF.")
+    return text
+
+
+def parse_docx(data):
+    from docx import Document
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        entries = archive.infolist()
+        if len(entries) > 2000 or sum(e.file_size for e in entries) > MAX_DOCX_EXPANDED:
+            raise ValueError("The DOCX archive exceeds safe expansion limits.")
+        if "word/document.xml" not in archive.namelist():
+            raise ValueError("The file is not a valid DOCX document.")
+    doc = Document(io.BytesIO(data))
+    parts = [p.text for p in doc.paragraphs]
+    for table in doc.tables:
+        for row in table.rows:
+            parts.append(" | ".join(cell.text for cell in row.cells))
+    return "\n".join(parts)
+
+
+def extract_text_from_file(file_obj, filename=None):
+    name = filename or getattr(file_obj, "filename", None) or str(file_obj)
+    ext = Path(name).suffix.lower()
+    if ext not in ALLOWED_EXTENSIONS:
+        raise ValueError("Only TXT, PDF and DOCX are supported. Convert legacy DOC files to DOCX first.")
+    data = _read(file_obj)
+    try:
+        text = {".txt": parse_txt, ".pdf": parse_pdf, ".docx": parse_docx}[ext](data)
+        return validate_text(text)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError("The file could not be read. It may be damaged or have the wrong extension.") from exc

@@ -1,351 +1,303 @@
+"""VeriTextAI Flask app with private libraries and reproducible similarity reports."""
+import hmac
+import math
 import os
 import re
-import html
-import json
+import secrets
+import threading
 import time
-import uuid
-from flask import Flask, render_template, request, jsonify, make_response
-from document_parser import extract_text_from_file
+from collections import defaultdict, deque
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
+
+from flask import Flask, jsonify, redirect, render_template, request, send_file, session, url_for
+from werkzeug.exceptions import HTTPException
+from werkzeug.utils import secure_filename
+
+from document_parser import MAX_UPLOAD_BYTES, extract_text_from_file, validate_text
 from plagiarism_engine import compare_documents
+from repository_manager import Repository, stats
+from reports import make_pdf_report
 from web_searcher import search_online_sources
-from repository_manager import (
-    init_repository,
-    add_document_to_repo,
-    get_all_repository_documents,
-    get_metadata as get_repo_metadata,
-    delete_document_from_repo,
-    get_repository_stats
-)
 
-app = Flask(__name__)
-app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16 MB max upload size
 
-# In-memory / JSON file scan history
-HISTORY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'history.json')
+def create_app(config=None):
+    app = Flask(__name__)
+    data_dir = Path(os.getenv("DATA_DIR", Path(__file__).parent / "data")).resolve()
+    production = os.getenv("APP_ENV", "development").lower() == "production"
+    secret = os.getenv("SECRET_KEY")
+    if production and (not secret or len(secret) < 32 or secret == "replace-with-generated-secret"):
+        raise RuntimeError("Production requires a random SECRET_KEY of at least 32 characters.")
+    app.config.update(SECRET_KEY=secret or secrets.token_hex(32),
+                      MAX_CONTENT_LENGTH=MAX_UPLOAD_BYTES, MAX_FORM_MEMORY_SIZE=512 * 1024,
+                      SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax",
+                      SESSION_COOKIE_SECURE=production, PERMANENT_SESSION_LIFETIME=8 * 3600,
+                      DATABASE_URL=os.getenv("DATABASE_URL", f"sqlite:///{data_dir / 'veritext_v2.db'}"),
+                      ALLOW_REGISTRATION=os.getenv("ALLOW_REGISTRATION", "1") == "1",
+                      ENABLE_WEB_SEARCH=os.getenv("ENABLE_WEB_SEARCH", "1") == "1",
+                      SEMANTIC_ENABLED=os.getenv("SEMANTIC_ENABLED", "1") == "1")
+    if config:
+        app.config.update(config)
+    if app.config["DATABASE_URL"].startswith("sqlite:///"):
+        path = app.config["DATABASE_URL"][len("sqlite:///"):]
+        if path != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+    repo = Repository(app.config["DATABASE_URL"])
+    app.extensions["repository"] = repo
+    hits, lock = defaultdict(deque), threading.Lock()
 
-def init_history():
-    os.makedirs(os.path.dirname(HISTORY_FILE), exist_ok=True)
-    if not os.path.exists(HISTORY_FILE):
-        with open(HISTORY_FILE, 'w', encoding='utf-8') as f:
-            json.dump([], f, indent=2)
+    def csrf_token():
+        if "csrf" not in session:
+            session["csrf"] = secrets.token_urlsafe(32)
+        return session["csrf"]
 
-def load_history():
-    init_history()
-    try:
-        with open(HISTORY_FILE, 'r', encoding='utf-8') as f:
-            return json.load(f)
-    except Exception:
-        return []
+    app.jinja_env.globals["csrf_token"] = csrf_token
 
-def save_history_entry(entry):
-    init_history()
-    history = load_history()
-    history.insert(0, entry) # latest first
-    # keep last 50 entries
-    history = history[:50]
-    with open(HISTORY_FILE, 'w', encoding='utf-8') as f:
-        json.dump(history, f, indent=2)
+    def limited(key, maximum, window=60):
+        # Single-instance, bounded in-process limiter. Scale using a shared gateway/Redis.
+        if app.testing:
+            return False
+        now = time.monotonic()
+        with lock:
+            if len(hits) >= 4096:
+                for k in list(hits):
+                    if not hits[k] or hits[k][-1] < now - 3600:
+                        del hits[k]
+                if key not in hits and len(hits) >= 4096:
+                    return True
+            values = hits[key]
+            while values and values[0] <= now - window:
+                values.popleft()
+            if len(values) >= maximum:
+                return True
+            values.append(now)
+        return False
 
-def populate_default_repository():
-    """Populates repository with sample documents if empty."""
-    meta = get_repo_metadata()
-    if not meta:
-        sample_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sample_documents')
-        if os.path.exists(sample_dir):
-            for fname in os.listdir(sample_dir):
-                fpath = os.path.join(sample_dir, fname)
-                if os.path.isfile(fpath) and fname.endswith(('.txt', '.docx', '.pdf')):
-                    try:
-                        add_document_to_repo(fpath, fname)
-                        print(f"[AppInit] Added sample document to repo: {fname}")
-                    except Exception as e:
-                        print(f"[AppInit] Error adding sample document {fname}: {e}")
+    @app.before_request
+    def guard():
+        if request.endpoint in {"static", "health"}:
+            return
+        is_api = request.path.startswith("/api/")
+        if request.endpoint not in {"login", "register"} and not session.get("user_id"):
+            return (jsonify(error="Sign in first."), 401) if is_api else redirect(url_for("login"))
+        if session.get("user_id") and not repo.has_user(session["user_id"]):
+            session.clear()
+            return (jsonify(error="Sign in first."), 401) if is_api else redirect(url_for("login"))
+        if request.method not in {"GET", "HEAD", "OPTIONS"}:
+            token = request.headers.get("X-CSRF-Token") if is_api else request.form.get("csrf_token", "")
+            if not isinstance(token, str) or not token.isascii() or len(token) > 128 or not hmac.compare_digest(token, csrf_token()):
+                return (jsonify(error="Invalid CSRF token. Refresh and retry."), 403) if is_api else ("Invalid CSRF token. Reload this page.", 403)
+        if request.endpoint in {"login", "register"} and request.method == "POST":
+            if limited(("auth", request.remote_addr), 12, 60):
+                return "Too many attempts. Please try again in a minute.", 429
+        if is_api and limited(("api", session.get("user_id")), 60, 60):
+            return jsonify(error="Too many requests. Please try again shortly."), 429
+        if request.endpoint == "check_plagiarism" and limited(("scan", session.get("user_id")), 6, 60):
+            return jsonify(error="Scan limit reached. Please wait a minute."), 429
 
-@app.route('/')
-def index():
-    return render_template('index.html')
-
-@app.route('/api/check', methods=['POST'])
-def check_plagiarism():
-    try:
-        query_text = ""
-        filename = "Pasted Text"
-        
-        # Check if request has file upload
-        if 'file' in request.files and request.files['file'].filename != '':
-            file = request.files['file']
-            filename = file.filename
-            query_text = extract_text_from_file(file, filename=filename)
-        else:
-            # Json or form text input
-            if request.is_json:
-                data = request.get_json() or {}
-                query_text = data.get('text', '')
-                filename = data.get('filename', 'Pasted Text')
-            else:
-                query_text = request.form.get('text', '')
-                filename = request.form.get('filename', 'Pasted Text')
-
-        query_text = query_text.strip()
-        if not query_text:
-            return jsonify({'error': 'No text or valid file provided for analysis.'}), 400
-
-        # Parse parameters
-        try:
-            if request.is_json:
-                data = request.get_json() or {}
-                check_local = bool(data.get('check_local', True))
-                check_web = bool(data.get('check_web', True))
-                exact_thresh = float(data.get('exact_threshold', 88)) / 100.0
-                paraphrase_thresh = float(data.get('paraphrase_threshold', 68)) / 100.0
-            else:
-                check_local = request.form.get('check_local', 'true').lower() == 'true'
-                check_web = request.form.get('check_web', 'true').lower() == 'true'
-                exact_thresh = float(request.form.get('exact_threshold', 88)) / 100.0
-                paraphrase_thresh = float(request.form.get('paraphrase_threshold', 68)) / 100.0
-        except (ValueError, TypeError):
-            exact_thresh = 0.88
-            paraphrase_thresh = 0.68
-
-        reference_docs = []
-
-        # 1. Local Repository Documents
-        if check_local:
-            local_docs = get_all_repository_documents()
-            reference_docs.extend(local_docs)
-
-        # 2. Online Web Search Documents
-        if check_web:
-            try:
-                web_docs = search_online_sources(query_text, max_queries=4, max_pages=6)
-                reference_docs.extend(web_docs)
-            except Exception as e:
-                print(f"[API Check] Web search warning: {e}")
-
-        # 3. Perform AI Plagiarism Comparison
-        start_time = time.time()
-        results = compare_documents(
-            query_text=query_text,
-            reference_docs=reference_docs,
-            exact_threshold=exact_thresh,
-            paraphrase_threshold=paraphrase_thresh
-        )
-        elapsed_time = round(time.time() - start_time, 2)
-
-        scan_id = str(uuid.uuid4())[:8]
-        results['scan_id'] = scan_id
-        results['filename'] = filename
-        results['word_count'] = len(query_text.split())
-        results['char_count'] = len(query_text)
-        results['processing_time_sec'] = elapsed_time
-        results['timestamp'] = time.strftime('%Y-%m-%d %H:%M:%S')
-
-        # Save to history
-        history_entry = {
-            'scan_id': scan_id,
-            'filename': filename,
-            'overall_score': results['overall_score'],
-            'plagiarized_percent': results['plagiarized_percent'],
-            'exact_match_percent': results['exact_match_percent'],
-            'paraphrased_percent': results['paraphrased_percent'],
-            'unique_percent': results['unique_percent'],
-            'word_count': results['word_count'],
-            'total_sentences': results['total_sentences'],
-            'top_source': results['sources_summary'][0]['name'] if results['sources_summary'] else 'None',
-            'timestamp': results['timestamp']
-        }
-        save_history_entry(history_entry)
-
-        return jsonify(results)
-
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return jsonify({'error': f"An error occurred during plagiarism check: {str(e)}"}), 500
-
-@app.route('/api/repository', methods=['GET'])
-def get_repository():
-    meta = get_repo_metadata()
-    stats = get_repository_stats()
-    return jsonify({'files': meta, 'stats': stats})
-
-@app.route('/api/repository/upload', methods=['POST'])
-def upload_to_repository():
-    if 'file' not in request.files:
-        return jsonify({'error': 'No file uploaded.'}), 400
-    file = request.files['file']
-    if file.filename == '':
-        return jsonify({'error': 'Empty filename.'}), 400
-    
-    allowed_exts = ['.txt', '.pdf', '.docx', '.doc']
-    ext = os.path.splitext(file.filename)[1].lower()
-    if ext not in allowed_exts:
-        return jsonify({'error': f'Unsupported file type: {ext}. Allowed: .txt, .pdf, .docx'}), 400
-
-    try:
-        doc_entry = add_document_to_repo(file, file.filename)
-        return jsonify({'message': f"Document '{file.filename}' added to reference repository.", 'document': doc_entry})
-    except Exception as e:
-        return jsonify({'error': f"Failed to add document: {str(e)}"}), 500
-
-@app.route('/api/repository/<doc_id>', methods=['DELETE'])
-def delete_repository_doc(doc_id):
-    deleted = delete_document_from_repo(doc_id)
-    if deleted:
-        return jsonify({'message': 'Document deleted successfully.'})
-    else:
-        return jsonify({'error': 'Document ID not found.'}), 404
-
-@app.route('/api/history', methods=['GET', 'DELETE'])
-def manage_history():
-    if request.method == 'DELETE':
-        save_history_entry([])
-        with open(HISTORY_FILE, 'w', encoding='utf-8') as f:
-            json.dump([], f)
-        return jsonify({'message': 'Scan history cleared.'})
-    return jsonify(load_history())
-
-import html
-
-@app.route('/api/export-report', methods=['POST'])
-def export_report():
-    try:
-        data = request.get_json() or {}
-        raw_filename = data.get('filename', 'Plagiarism_Report')
-        filename = html.escape(raw_filename)
-        safe_filename = re.sub(r'[^\w\.-]', '_', raw_filename)
-        overall_score = data.get('overall_score', 0)
-        exact_pct = data.get('exact_match_percent', 0)
-        para_pct = data.get('paraphrased_percent', 0)
-        unique_pct = data.get('unique_percent', 0)
-        total_sents = data.get('total_sentences', 0)
-        sentences = data.get('sentence_results', [])
-        sources = data.get('sources_summary', [])
-        timestamp = html.escape(str(data.get('timestamp', time.strftime('%Y-%m-%d %H:%M:%S'))))
-
-        # Generate HTML report
-        sents_html = ""
-        for s in sentences:
-            s_text = html.escape(str(s.get('text', '')))
-            s_status = html.escape(str(s.get('status', 'unique')))
-            s_sim = s.get('similarity', 0)
-            s_source = html.escape(str(s.get('matched_source', '')))
-            s_matched_sent = html.escape(str(s.get('matched_sentence', '')))
-
-            bg_color = '#fee2e2' if s_status == 'exact' else ('#fef3c7' if s_status == 'paraphrased' else '#dcfce7')
-            border_color = '#ef4444' if s_status == 'exact' else ('#f59e0b' if s_status == 'paraphrased' else '#22c55e')
-            
-            sents_html += f"""
-            <div style="margin-bottom: 12px; padding: 12px 16px; background-color: {bg_color}; border-left: 4px solid {border_color}; border-radius: 6px;">
-                <p style="margin: 0 0 6px 0; font-size: 14px; font-weight: 500; color: #1e293b;">{s_text}</p>
-                <div style="font-size: 12px; color: #64748b; display: flex; gap: 16px;">
-                    <span>Status: <strong style="text-transform: capitalize;">{s_status}</strong></span>
-                    <span>Similarity: <strong>{s_sim}%</strong></span>
-                    {f"<span>Matched Source: <strong>{s_source}</strong></span>" if s_source else ""}
-                </div>
-                {f'<p style="margin: 6px 0 0 0; font-size: 12px; color: #475569; font-style: italic;">Matched sentence: "{s_matched_sent}"</p>' if s_matched_sent else ''}
-            </div>
-            """
-
-        sources_html = ""
-        for src in sources:
-            src_name = html.escape(str(src.get('name', '')))
-            src_type = html.escape(str(src.get('doc_type', '')))
-            src_count = src.get('match_count', 0)
-            src_sim = src.get('highest_sim', 0)
-            sources_html += f"""
-            <tr>
-                <td style="padding: 10px; border-bottom: 1px solid #e2e8f0; font-size: 13px;">{src_name}</td>
-                <td style="padding: 10px; border-bottom: 1px solid #e2e8f0; font-size: 13px; text-transform: uppercase;">{src_type}</td>
-                <td style="padding: 10px; border-bottom: 1px solid #e2e8f0; font-size: 13px;">{src_count}</td>
-                <td style="padding: 10px; border-bottom: 1px solid #e2e8f0; font-size: 13px; font-weight: bold;">{src_sim}%</td>
-            </tr>
-            """
-
-        html_content = f"""
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <meta charset="utf-8">
-            <title>Plagiarism Analysis Report - {filename}</title>
-            <style>
-                body {{ font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; margin: 40px; color: #0f172a; background: #f8fafc; }}
-                .container {{ max-width: 900px; margin: 0 auto; background: #ffffff; padding: 40px; border-radius: 12px; box-shadow: 0 4px 20px rgba(0,0,0,0.08); }}
-                .header {{ border-bottom: 2px solid #e2e8f0; padding-bottom: 20px; margin-bottom: 30px; display: flex; justify-content: space-between; align-items: center; }}
-                .title {{ font-size: 24px; font-weight: 700; color: #1e1b4b; margin: 0; }}
-                .meta {{ font-size: 13px; color: #64748b; margin-top: 4px; }}
-                .metrics {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 30px; }}
-                .metric-card {{ background: #f1f5f9; padding: 16px; border-radius: 8px; text-align: center; }}
-                .metric-val {{ font-size: 24px; font-weight: 800; color: #312e81; }}
-                .metric-lbl {{ font-size: 12px; color: #64748b; text-transform: uppercase; margin-top: 4px; }}
-                h2 {{ font-size: 18px; margin-top: 30px; margin-bottom: 16px; color: #1e1b4b; border-bottom: 1px solid #e2e8f0; padding-bottom: 8px; }}
-                table {{ width: 100%; border-collapse: collapse; margin-bottom: 30px; }}
-                th {{ text-align: left; padding: 10px; background: #f1f5f9; font-size: 12px; text-transform: uppercase; color: #475569; }}
-            </style>
-        </head>
-        <body>
-            <div class="container">
-                <div class="header">
-                    <div>
-                        <h1 class="title">Plagiarism Analysis Report</h1>
-                        <div class="meta">Document: <strong>{filename}</strong> | Generated: {timestamp}</div>
-                    </div>
-                </div>
-
-                <div class="metrics">
-                    <div class="metric-card">
-                        <div class="metric-val" style="color: {'#dc2626' if overall_score >= 30 else '#16a34a'};">{overall_score}%</div>
-                        <div class="metric-lbl">Overall Plagiarism</div>
-                    </div>
-                    <div class="metric-card">
-                        <div class="metric-val" style="color: #dc2626;">{exact_pct}%</div>
-                        <div class="metric-lbl">Exact Matches</div>
-                    </div>
-                    <div class="metric-card">
-                        <div class="metric-val" style="color: #d97706;">{para_pct}%</div>
-                        <div class="metric-lbl">Paraphrased</div>
-                    </div>
-                    <div class="metric-card">
-                        <div class="metric-val" style="color: #16a34a;">{unique_pct}%</div>
-                        <div class="metric-lbl">Unique Content</div>
-                    </div>
-                </div>
-
-                <h2>Top Matching Sources</h2>
-                <table>
-                    <thead>
-                        <tr>
-                            <th>Source Name</th>
-                            <th>Type</th>
-                            <th>Matched Sentences</th>
-                            <th>Highest Similarity</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        {sources_html if sources_html else '<tr><td colspan="4" style="padding: 15px; text-align: center; color: #94a3b8;">No plagiarism matching sources found. Document is unique.</td></tr>'}
-                    </tbody>
-                </table>
-
-                <h2>Sentence-by-Sentence Breakdown ({total_sents} sentences analyzed)</h2>
-                {sents_html}
-            </div>
-        </body>
-        </html>
-        """
-
-        response = make_response(html_content)
-        response.headers["Content-Type"] = "text/html"
-        response.headers["Content-Disposition"] = f"attachment; filename=Plagiarism_Report_{safe_filename}.html"
+    @app.after_request
+    def security_headers(response):
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; "
+            "font-src 'self' https://fonts.gstatic.com https://cdnjs.cloudflare.com; img-src 'self' data:; "
+            "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'")
+        if request.endpoint != "static":
+            response.headers["Cache-Control"] = "no-store"
         return response
 
-    except Exception as e:
-        return jsonify({'error': f"Failed to generate report: {str(e)}"}), 500
+    @app.errorhandler(HTTPException)
+    def http_error(exc):
+        if request.path.startswith("/api/"):
+            return jsonify(error=exc.description), exc.code
+        return exc
 
-if __name__ == '__main__':
-    init_repository()
-    populate_default_repository()
-    print("\n========================================================")
-    print("  AI-Powered Plagiarism Detection System (Flask App)  ")
-    print("  Running at http://127.0.0.1:5000                   ")
-    print("========================================================\n")
-    app.run(host='0.0.0.0', port=5000, debug=True)
+    @app.errorhandler(Exception)
+    def unexpected_error(exc):
+        app.logger.exception("Application request failed.")
+        return (jsonify(error="An internal error occurred. Please try again."), 500) if request.path.startswith("/api/") else ("An internal error occurred.", 500)
+
+    def sign_in(user):
+        session.clear()
+        session["user_id"] = user["id"]
+        session["username"] = user["username"]
+        session.permanent = True
+        csrf_token()
+        return redirect(url_for("index"))
+
+    @app.get("/health")
+    def health():
+        return jsonify(status="ok")
+
+    @app.route("/login", methods=["GET", "POST"])
+    def login():
+        if request.method == "POST":
+            username = request.form.get("username", "").strip().casefold()
+            password = request.form.get("password", "")
+            if len(username) <= 80 and len(password) <= 128:
+                user = repo.authenticate(username, password)
+                if user:
+                    return sign_in(user)
+            return render_template("auth.html", mode="login", error="Invalid username or password."), 401
+        return render_template("auth.html", mode="login")
+
+    @app.route("/register", methods=["GET", "POST"])
+    def register():
+        if not app.config["ALLOW_REGISTRATION"]:
+            return "Account registration is disabled.", 403
+        if request.method == "POST":
+            username = request.form.get("username", "").strip().casefold()
+            password = request.form.get("password", "")
+            if not re.fullmatch(r"[a-z0-9_.-]{3,80}", username) or not 10 <= len(password) <= 128:
+                return render_template("auth.html", mode="register", error="Use a 3–80 character username and a 10–128 character password."), 400
+            uid = repo.register(username, password)
+            if not uid:
+                return render_template("auth.html", mode="register", error="That username is already taken."), 409
+            return sign_in({"id": uid, "username": username})
+        return render_template("auth.html", mode="register")
+
+    @app.post("/logout")
+    def logout():
+        session.clear()
+        return redirect(url_for("login"))
+
+    @app.get("/")
+    def index():
+        return render_template("index.html", username=session["username"], web_available=app.config["ENABLE_WEB_SEARCH"])
+
+    def boolean(data, key, default):
+        value = data.get(key, default)
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str) and value.lower() in ("true", "false"):
+            return value.lower() == "true"
+        raise ValueError(f"{key} must be true or false.")
+
+    def options(data):
+        local = boolean(data, "check_local", True)
+        web = boolean(data, "check_web", False)
+        if not (local or web):
+            raise ValueError("Select at least one source.")
+        if web and not app.config["ENABLE_WEB_SEARCH"]:
+            raise ValueError("Online search is disabled on this server.")
+        try:
+            exact = float(data.get("exact_threshold", 88))
+            para = float(data.get("paraphrase_threshold", 74))
+            fallback = float(data.get("fallback_threshold", 40))
+        except (TypeError, ValueError):
+            raise ValueError("Thresholds must be numbers.") from None
+        if not (math.isfinite(exact) and math.isfinite(para) and math.isfinite(fallback) and 0 < para < exact <= 100 and 0 < fallback < exact):
+            raise ValueError("Thresholds must satisfy 0 < paraphrase < near-copy <= 100%.")
+        return local, web, exact / 100, para / 100, fallback / 100
+
+    @app.post("/api/check")
+    def check_plagiarism():
+        start = time.monotonic()
+        user_id = session["user_id"]
+        try:
+            data = request.get_json() if request.is_json else request.form
+            if not hasattr(data, "get"):
+                raise ValueError("Provide a JSON object or form data.")
+            local, web, exact, para, fallback = options(data)
+            uploaded = request.files.get("file")
+            if uploaded and uploaded.filename:
+                filename = secure_filename(uploaded.filename) or "document"
+                query = extract_text_from_file(uploaded, uploaded.filename)
+            else:
+                raw_name = data.get("filename", "Pasted Text")
+                if not isinstance(raw_name, str):
+                    raise ValueError("Filename must be text.")
+                filename = raw_name[:255]
+                query = validate_text(data.get("text", ""))
+            reference_docs = repo.references(user_id) if local else []
+            local_count = len(reference_docs)
+            coverage = {"status": "disabled", "pages": 0, "queries": 0, "query_failures": 0,
+                        "snippets": 0, "note": "Online search was not requested."}
+            if web:
+                try:
+                    web_docs, coverage = search_online_sources(query)
+                    reference_docs.extend(web_docs)
+                except Exception:
+                    coverage.update(status="unavailable", note="Online search failed. No web sources could be compared.")
+            result = compare_documents(query, reference_docs, exact, para, use_semantic=app.config["SEMANTIC_ENABLED"], fallback_threshold=fallback)
+            if web and result["analysis_status"] == "compared":
+                result["analysis_status"] = "partial"
+            result.update(scan_id=uuid4().hex, filename=filename, word_count=len(query.split()),
+                          char_count=len(query), processing_time_sec=round(time.monotonic() - start, 2),
+                          timestamp=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                          local_document_count=local_count, web_coverage=coverage,
+                          disclaimer="Similarity against available sources is not proof of plagiarism or originality.")
+            repo.save_scan(user_id, result)
+            return jsonify(result)
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
+
+    @app.get("/api/repository")
+    def get_repository():
+        rows = repo.list_documents(session["user_id"])
+        return jsonify(files=rows, stats=stats(rows))
+
+    @app.post("/api/repository/upload")
+    def upload_to_repository():
+        file = request.files.get("file")
+        if not file or not file.filename:
+            return jsonify(error="Select a document."), 400
+        try:
+            text = extract_text_from_file(file, file.filename)
+            file.seek(0, 2)
+            size = file.tell()
+            file.seek(0)
+            row = repo.add_document(session["user_id"], secure_filename(file.filename) or "document", text, size)
+            return jsonify(message="Reference document added.", document=row), 201
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
+
+    @app.delete("/api/repository/<doc_id>")
+    def delete_repository_doc(doc_id):
+        if repo.delete_document(session["user_id"], doc_id):
+            return jsonify(message="Document deleted.")
+        return jsonify(error="Document not found."), 404
+
+    @app.route("/api/history", methods=["GET", "DELETE"])
+    def manage_history():
+        if request.method == "DELETE":
+            repo.clear_history(session["user_id"])
+            return jsonify(message="History cleared.")
+        return jsonify(repo.history(session["user_id"]))
+
+    @app.get("/api/scans/<scan_id>")
+    def get_scan(scan_id):
+        result = repo.get_scan(session["user_id"], scan_id)
+        return jsonify(result) if result else (jsonify(error="Scan not found."), 404)
+
+    @app.route("/api/export-report", methods=["POST"])
+    def export_report():
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or not isinstance(data.get("scan_id"), str):
+            return jsonify(error="Supply a saved scan ID."), 400
+        return download_report(data["scan_id"], data.get("format", "html"))
+
+    @app.get("/api/scans/<scan_id>/report/<fmt>")
+    def download_report(scan_id, fmt):
+        result = repo.get_scan(session["user_id"], scan_id)
+        if not result:
+            return jsonify(error="Scan not found."), 404
+        basename = f"VeriTextAI_{scan_id[:12]}"
+        if fmt == "pdf":
+            return send_file(make_pdf_report(result), as_attachment=True, download_name=basename + ".pdf", mimetype="application/pdf")
+        if fmt == "html":
+            response = app.make_response(render_template("report.html", report=result))
+            response.headers["Content-Disposition"] = f'attachment; filename="{basename}.html"'
+            return response
+        return jsonify(error="Report format must be html or pdf."), 400
+
+    return app
+
+
+app = create_app()
+
+if __name__ == "__main__":
+    app.run(host="127.0.0.1", port=int(os.getenv("PORT", "5000")), debug=False)
