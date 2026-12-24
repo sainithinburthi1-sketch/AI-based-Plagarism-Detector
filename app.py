@@ -35,6 +35,7 @@ def create_app(config=None):
                       SESSION_COOKIE_SECURE=production, PERMANENT_SESSION_LIFETIME=8 * 3600,
                       DATABASE_URL=os.getenv("DATABASE_URL", f"sqlite:///{data_dir / 'veritext_v2.db'}"),
                       ALLOW_REGISTRATION=os.getenv("ALLOW_REGISTRATION", "1") == "1",
+                      DEMO_MODE=os.getenv("DEMO_MODE", "0") == "1",
                       ENABLE_WEB_SEARCH=os.getenv("ENABLE_WEB_SEARCH", "1") == "1",
                       SEMANTIC_ENABLED=os.getenv("SEMANTIC_ENABLED", "1") == "1")
     if config:

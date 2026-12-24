@@ -13,7 +13,7 @@ LOG = logging.getLogger(__name__)
 MODEL_NAME = os.getenv("SEMANTIC_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
 MODEL_REVISION = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
 MAX_QUERY_SENTENCES = 250
-MAX_REFERENCE_SENTENCES = 3000
+MAX_REFERENCE_SENTENCES = int(os.getenv("MAX_REFERENCE_SENTENCES", "3000"))
 MAX_SENTENCE_CHARS = 700
 _ST_MODEL = None
 _ST_MODEL_FAILED = False
@@ -27,11 +27,15 @@ def get_sentence_transformer_model():
     with _MODEL_LOCK:
         if _ST_MODEL is None and not _ST_MODEL_FAILED:
             try:
-                import torch
-                from sentence_transformers import SentenceTransformer
-                torch.set_num_threads(min(4, os.cpu_count() or 1))
-                kwargs = {"revision": MODEL_REVISION} if MODEL_NAME == "sentence-transformers/all-MiniLM-L6-v2" else {}
-                _ST_MODEL = SentenceTransformer(MODEL_NAME, device="cpu", **kwargs)
+                if os.getenv("SEMANTIC_BACKEND", "torch") == "onnx":
+                    from lightweight_model import OnnxMiniLM
+                    _ST_MODEL = OnnxMiniLM(os.environ["SEMANTIC_ONNX_DIR"])
+                else:
+                    import torch
+                    from sentence_transformers import SentenceTransformer
+                    torch.set_num_threads(min(4, os.cpu_count() or 1))
+                    kwargs = {"revision": MODEL_REVISION} if MODEL_NAME == "sentence-transformers/all-MiniLM-L6-v2" else {}
+                    _ST_MODEL = SentenceTransformer(MODEL_NAME, device="cpu", **kwargs)
             except Exception:
                 LOG.warning("Semantic model unavailable; using lexical fallback.")
                 _ST_MODEL_FAILED = True

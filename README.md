@@ -159,3 +159,17 @@ JSON scan example: `{"text":"Example document to compare.","check_local":true,"c
 ## License
 
 MIT — see [LICENSE](LICENSE). Author: Sainithinburthi.
+
+### Free Render portfolio demo
+
+Use `render-free.yaml` as the Render Blueprint path for an explicitly free
+web service and PostgreSQL database. The free image (`Dockerfile.free`)
+runs a pinned, verified 23 MB quantized ONNX version of the same MiniLM
+encoder without PyTorch, and caps the reference scan at 500 sentences.
+Quantized results may differ slightly from the full precision benchmark.
+The original Dockerfile and render.yaml remain available for production
+deployments. Render's free web services sleep after inactivity, have shared
+monthly usage limits, and its free databases expire after 30 days; this
+deployment is a public demo, not permanent storage. Do not upload confidential
+documents. Upgrade the database before expiration to retain accounts and
+documents. See https://render.com/docs/free.

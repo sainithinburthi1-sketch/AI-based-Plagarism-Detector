@@ -8,6 +8,7 @@
   <a class="brand-title" href="{{ url_for('login') }}">VeriText<span class="brand-accent">AI</span></a>
   <h1>{{ 'Welcome back' if mode == 'login' else 'Create your account' }}</h1>
   <p>Sign in to your private similarity checker and reference library.</p>
+  {% if config.DEMO_MODE %}<p><small>Public portfolio demo: free hosting and temporary database. Do not upload confidential documents; accounts and saved references may be removed when the free database expires.</small></p>{% endif %}
   {% if error %}<p class="auth-error" role="alert">{{ error }}</p>{% endif %}
   <form method="post">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
