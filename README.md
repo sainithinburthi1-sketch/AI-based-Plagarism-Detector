@@ -1,5 +1,9 @@
 # VeriTextAI — AI-Assisted Plagiarism Screening
 
+**Live demo:** [Open VeriTextAI — AI Plagiarism Detector](https://veritextai.onrender.com/)
+
+Create a free demo account to try document scanning, semantic similarity detection and PDF/HTML reports. The free hosting may take a minute to wake up after inactivity; avoid uploading confidential documents to the public demo.
+
 A Python/Flask application that compares TXT, PDF and DOCX documents against a private reference library and optional online sources. It combines normalized exact text matching, word n-gram TF-IDF and pretrained Sentence-Transformers embeddings, with an explainable sentence-level dashboard.
 
 **Important:** this is a similarity screening tool, not proof of plagiarism, authorship, or originality. Results depend on the available sources and chosen thresholds. A missing result is **not assessed**, not 100% original.
