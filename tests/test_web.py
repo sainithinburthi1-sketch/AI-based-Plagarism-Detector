@@ -32,5 +32,55 @@ def test_web_snippets_distinguished(monkeypatch):
 def test_search_failure_not_success(monkeypatch):
     def fail(*_,**__): raise RuntimeError()
     monkeypatch.setattr(web,"search_duckduckgo", fail)
+    monkeypatch.setattr(web,"search_wikipedia", fail)
     docs, status = web.search_online_sources("One long sentence that is used for a search query.")
     assert not docs and status["status"] == "unavailable"
+
+def test_wikipedia_fallback_and_provider_reporting(monkeypatch):
+    def fail(*_, **__):
+        raise RuntimeError("General web search unavailable")
+    monkeypatch.setattr(web, "search_duckduckgo", fail)
+    monkeypatch.setattr(web, "search_wikipedia", lambda *a, **k: [
+        {"id": "wiki", "name": "Earth", "text": "Earth is the third planet from the Sun.",
+         "url": "https://en.wikipedia.org/wiki/Earth", "type": "web",
+         "coverage": "wikipedia_excerpt", "provider": "Wikipedia"}])
+    docs, coverage = web.search_online_sources("Earth is the third planet from the Sun.")
+    assert docs[0]["provider"] == "Wikipedia"
+    assert coverage["status"] == "limited" and coverage["providers"] == ["Wikipedia"]
+    assert coverage["provider_errors"]["DuckDuckGo"] == 1
+    assert "Wikipedia" in coverage["note"] and "limited" in coverage["note"]
+
+
+def test_wikipedia_relaxes_when_phrase_not_found(monkeypatch):
+    calls = []
+    def search(query, limit):
+        calls.append(query)
+        return [] if query.startswith('"') else [{"name": "Test"}]
+    monkeypatch.setattr(web, "_wikimedia_query", search)
+    assert web.search_wikipedia('"test phrase"') == [{"name": "Test"}]
+    assert calls == ['"test phrase"', "test phrase"]
+
+
+def test_wikimedia_response_is_labeled_and_restricted(monkeypatch):
+    import json
+    class Response:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def geturl(self): return web.WIKIMEDIA_API
+        def read(self, _):
+            return json.dumps({"query": {
+                "pages": [
+                    {"pageid": 1, "title": "Earth", "fullurl": "https://en.wikipedia.org/wiki/Earth",
+                     "extract": "Earth is the third planet from the Sun."},
+                    {"pageid": 2, "title": "Not a Wikimedia page", "fullurl": "https://example.com/x",
+                     "extract": "Ignore this."},
+                ],
+                "search": [{"pageid": 1, "snippet": "<span class='searchmatch'>Earth</span> has a moon."}]
+            }}).encode()
+    monkeypatch.setattr(web, "urlopen", lambda request, timeout: Response())
+    docs = web._wikimedia_query('"Earth is the third planet"', 3)
+    assert len(docs) == 1
+    assert docs[0]["coverage"] == "wikipedia_excerpt_and_snippet"
+    assert docs[0]["provider"] == "Wikipedia"
+    assert "Earth has a moon." in docs[0]["text"] and "<span" not in docs[0]["text"]

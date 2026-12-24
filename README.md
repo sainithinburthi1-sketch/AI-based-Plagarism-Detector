@@ -9,7 +9,7 @@ A Python/Flask application that compares TXT, PDF and DOCX documents against a p
 - File upload and pasted text, drag-and-drop, adjustable match thresholds and a demo.
 - Account registration/login, private reference libraries, CSRF protection and authenticated scan/report access.
 - Verbatim, near-copy, possible paraphrase and no-detected-match results, with source comparison.
-- Live optional web search using selected phrases; public HTTPS page excerpts or search snippets labelled individually.
+- Live optional web search using selected phrases; public HTTPS page excerpts or search snippets labelled individually. If general DuckDuckGo search returns no usable sources, the official English Wikipedia API supplies limited excerpts/snippets; the result identifies the actual source provider.
 - Local SQLite or PostgreSQL database, saved text-based scans (latest 50 per account), HTML/PDF reports.
 - Semantic-model status, search coverage, and clear fallback/partial-analysis messages.
 - Unit/API/DOM tests, GitHub Actions, Docker and a deployment blueprint.

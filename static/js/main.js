@@ -158,7 +158,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const engine = data.engine === "hybrid" ? "Semantic + lexical model" : data.engine === "tfidf" ? "TF-IDF lexical fallback (paraphrase detection limited)" : "No comparison";
     let message = data.analysis_status === "insufficient_sources" ? "No usable reference sources. Originality cannot be assessed." : engine + " · " + data.reference_sentences + " reference chunks compared.";
     if (data.references_truncated) message += " Reference limit reached; results cover only part of the library.";
-    if (data.web_coverage.status !== "disabled") message += " Web: " + data.web_coverage.pages + " sources (" + data.web_coverage.snippets + " snippets); coverage is limited.";
+    if (data.web_coverage.status !== "disabled") message += " Web: " + data.web_coverage.pages + " sources (" + data.web_coverage.snippets + " include snippets). " + (data.web_coverage.note || "Coverage is limited.");
     message += " " + data.disclaimer + " Detected text share is the word share of flagged chunks, not a probability.";
     set("analysis-notice", message);
     set("legend-exact", "Verbatim / near-copy (lexical ≥" + data.thresholds.near_copy + "%)");
