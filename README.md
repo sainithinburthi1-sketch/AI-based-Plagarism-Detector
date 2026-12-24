@@ -120,7 +120,7 @@ On PowerShell, use `$env:RUN_SEMANTIC_TEST="1"` before running pytest. Optional 
 2. Run `docker compose up --build`.
 3. Open `http://127.0.0.1:8000`. Docker uses persistent local data/model cache volumes.
 
-For a public deployment use HTTPS, set `APP_ENV=production`, configure a strong secret and a persistent database. The included `render.yaml` is an optional Render blueprint for Docker + PostgreSQL; review hosting costs, memory limits (Torch model loading), egress and database backups before provisioning. No hosting is automatically created by this repository. The bundled Gunicorn configuration uses one worker; scale with shared rate limiting and a background job queue if needed.
+For a public deployment use HTTPS, set `APP_ENV=production`, configure a strong secret and a persistent database. The included `render-production.yaml` is an optional production Render blueprint for Docker + PostgreSQL; review hosting costs, memory limits (Torch model loading), egress and database backups before provisioning. No hosting is automatically created by this repository. The bundled Gunicorn configuration uses one worker; scale with shared rate limiting and a background job queue if needed.
 
 ### Upgrade from the original JSON app
 
@@ -162,12 +162,12 @@ MIT — see [LICENSE](LICENSE). Author: Sainithinburthi.
 
 ### Free Render portfolio demo
 
-Use `render-free.yaml` as the Render Blueprint path for an explicitly free
+Use the default `render.yaml` (or equivalent `render-free.yaml`) as the Render Blueprint path for an explicitly free
 web service and PostgreSQL database. The free image (`Dockerfile.free`)
 runs a pinned, verified 23 MB quantized ONNX version of the same MiniLM
 encoder without PyTorch, and caps the reference scan at 500 sentences.
 Quantized results may differ slightly from the full precision benchmark.
-The original Dockerfile and render.yaml remain available for production
+The original Dockerfile and render-production.yaml remain available for production
 deployments. Render's free web services sleep after inactivity, have shared
 monthly usage limits, and its free databases expire after 30 days; this
 deployment is a public demo, not permanent storage. Do not upload confidential

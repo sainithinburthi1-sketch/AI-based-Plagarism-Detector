@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: veritextai
+    runtime: docker
+    healthCheckPath: /health
+    envVars:
+      - key: SECRET_KEY
+        generateValue: true
+      - key: APP_ENV
+        value: production
+      - key: ALLOW_REGISTRATION
+        value: "1"
+      - key: ENABLE_WEB_SEARCH
+        value: "1"
+      - key: SEMANTIC_ENABLED
+        value: "1"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: veritextai-db
+          property: connectionString
+databases:
+  - name: veritextai-db
