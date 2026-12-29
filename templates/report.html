@@ -9,6 +9,7 @@
 <p>{{ report.disclaimer }}</p>
 <h2>Sentence breakdown</h2>
 {% for item in report.sentence_results %}
+{% if item.citation_hint %}<small>Possible citation. Review attribution manually.</small>{% endif %}
 <article><strong>{{ item.match_kind|replace('_',' ')|title }} · {{ 'Not assessed' if item.similarity is none else (item.similarity|string + '%') }}</strong>
 <p>{{ item.text }}</p>
 {% if item.matched_sentence %}<small>Source: {{ item.matched_source }} ({{ item.source_coverage }})</small><p>{{ item.matched_sentence }}</p>{% if item.matched_url %}<a href="{{ item.matched_url }}" rel="noopener noreferrer">{{ item.matched_url }}</a>{% endif %}{% endif %}

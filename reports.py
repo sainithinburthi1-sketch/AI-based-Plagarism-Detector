@@ -32,6 +32,8 @@ def make_pdf_report(result):
     for item in result["sentence_results"]:
         add(f"{item['index'] + 1}. {item['match_kind'].replace('_', ' ').title()} — {percent(item['similarity'])}", "Heading3")
         add(item["text"])
+        if item.get("citation_hint"):
+            add("Possible citation. Review attribution manually.")
         if item["matched_sentence"]:
             add(f"Matched source: {item['matched_source']} ({item['source_coverage']})")
             add(item["matched_sentence"])

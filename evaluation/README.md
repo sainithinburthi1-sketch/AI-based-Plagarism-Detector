@@ -29,3 +29,15 @@ To evaluate lexical-only mode use `--lexical-only`. For an already-downloaded pi
 | Hybrid 74% (validation-selected) | 77.31% | 79.60% | 78.44% | 66.85% | 70.90% |
 
 The hybrid threshold of 74% was selected using validation macro-F1: on held-out test it reduced false positives from 354 to 268, at the cost of more false negatives (128 to 234). The fallback threshold of 40% increased recall materially but is not equivalent to semantic detection. The product now defaults to these separate thresholds, which remain adjustable. See [full metrics](mrpc_results.json) for confusion counts and validation results.
+
+## Document regression checks
+
+Run `python evaluation/documents.py` after installing a working semantic encoder. Repeat with the free ONNX backend and with the multilingual PyTorch model described in [operations](../docs/operations.md). See [recorded output](document-results.json). Each case passes only if every chunk has the expected flag. The citation case still expects a similarity match.
+
+| Encoder configuration | TF-IDF | Encoder only | Hybrid | Hybrid wall time |
+|---|---:|---:|---:|---:|
+| all-MiniLM-L6-v2 (PyTorch) | 7/8 | 8/8 | 8/8 | 3.924 s |
+| all-MiniLM-L6-v2 (quantized ONNX) | 7/8 | 7/8 | 8/8 | 4.127 s |
+| paraphrase-multilingual-MiniLM-L12-v2 (PyTorch) | 7/8 | 8/8 | 8/8 | 7.851 s |
+
+These are small synthetic English fixtures. Each timing is one CPU run of all eight cases after loading the model, without persistent caching or network calls. System load differed. Do not use these numbers for capacity planning. TF-IDF missed the rewritten case. Quantized ONNX also missed that case in the encoder-only run. The standalone encoder batches query and reference strings together, while the hybrid engine embeds them separately. Quantized scores can depend on batch composition.

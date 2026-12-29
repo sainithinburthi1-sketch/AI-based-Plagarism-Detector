@@ -46,6 +46,8 @@
             </nav>
 
             <div class="nav-actions">
+                {% if config.ADMIN_USER_ID == session.user_id %}<a href="/admin">Admin</a>{% endif %}
+                {% if config.MAIL_ENABLED %}<a href="/recovery">Recovery email</a>{% endif %}
                 <span class="badge-tag">{{ username }}</span>
                 <form method="post" action="{{ url_for('logout') }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn btn-secondary btn-sm" type="submit">Sign out</button></form>
                 <button id="theme-toggle" class="icon-btn" title="Toggle Light/Dark Theme">
@@ -69,7 +71,7 @@
                     <div class="input-header">
                         <div class="input-mode-tabs">
                             <button class="mode-btn active" id="btn-mode-file">
-                                <i class="fa-solid fa-cloud-arrow-up"></i> Upload Document (.txt, .pdf, .docx)
+                                <i class="fa-solid fa-cloud-arrow-up"></i> Upload files
                             </button>
                             <button class="mode-btn" id="btn-mode-text">
                                 <i class="fa-solid fa-pen-to-square"></i> Paste Text
@@ -79,13 +81,13 @@
 
                     <!-- File Upload Dropzone -->
                     <div id="dropzone-area" class="dropzone">
-                        <input type="file" id="file-input" accept=".txt,.pdf,.docx" class="hidden-input">
+                        <input type="file" id="file-input" multiple accept=".txt,.pdf,.docx,.png,.jpeg,.jpg" class="hidden-input">
                         <div class="dropzone-content">
                             <div class="dropzone-icon">
                                 <i class="fa-solid fa-file-arrow-up"></i>
                             </div>
-                            <h3>Drag & Drop your document here</h3>
-                            <p>Supports <strong>.TXT</strong>, <strong>.PDF</strong>, and <strong>.DOCX</strong> files (Up to 16 MB)</p>
+                            <h3>Drag & Drop your documents here</h3>
+                            <p>Choose up to 5 TXT, PDF, DOCX, PNG or JPEG files (16 MB each). Scans use local OCR for images and pages without text.</p>
                             <button class="btn btn-secondary" id="btn-browse-file">
                                 <i class="fa-solid fa-folder-open"></i> Browse File
                             </button>
@@ -187,6 +189,7 @@
                 </div>
             </div>
 
+            <div id="batch-list" aria-live="polite" class="hidden"></div>
             <div id="results-content" class="results-wrapper">
                 <!-- Overview Header -->
                 <div class="results-header card-glass">
@@ -295,7 +298,7 @@
                 <button id="btn-upload-repo" class="btn btn-primary">
                     <i class="fa-solid fa-plus"></i> Add Reference Document
                 </button>
-                <input type="file" id="repo-file-input" accept=".txt,.pdf,.docx" class="hidden-input">
+                <input type="file" id="repo-file-input" accept=".txt,.pdf,.docx,.png,.jpeg,.jpg" class="hidden-input">
             </div>
 
             <!-- Stats Bar -->

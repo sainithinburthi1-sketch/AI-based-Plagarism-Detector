@@ -1,9 +1,10 @@
 """Transactional, user-scoped persistence for SQLite and PostgreSQL."""
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from sqlalchemy import (JSON, Column, Float, ForeignKey, Integer, MetaData, String,
+from sqlalchemy import (JSON, LargeBinary, Column, Float, ForeignKey, Integer, MetaData, String,
                         Table, Text, create_engine, delete, event, func, insert, select)
 from sqlalchemy.exc import IntegrityError
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -50,6 +51,8 @@ class Repository:
                 cursor.execute("PRAGMA busy_timeout=5000")
                 cursor.execute("PRAGMA journal_mode=WAL")
                 cursor.close()
+        if USE_PGVECTOR and self.engine.dialect.name != "postgresql":
+            raise ValueError("PGVECTOR_CACHE requires PostgreSQL and the vector extension.")
         metadata.create_all(self.engine)
 
     @staticmethod
@@ -142,3 +145,53 @@ def stats(files):
     return {"total_files": len(files), "total_words": sum(f["word_count"] for f in files),
             "total_sentences": sum(f["sentence_count"] for f in files),
             "total_size_mb": round(sum(f["size_bytes"] for f in files) / 1024 ** 2, 2)}
+
+
+
+embedding_cache = Table("embedding_cache", metadata,
+    Column("doc_id", String(32), ForeignKey("documents.id", ondelete="CASCADE"), primary_key=True),
+    Column("digest", String(64), primary_key=True),
+    Column("vectors", LargeBinary, nullable=False))
+
+
+USE_PGVECTOR = os.getenv("PGVECTOR_CACHE") == "1"
+if USE_PGVECTOR:
+    from pgvector.sqlalchemy import Vector
+    vector_rows = Table("reference_vectors", metadata,
+        Column("doc_id", String(32), ForeignKey("documents.id", ondelete="CASCADE"), primary_key=True),
+        Column("digest", String(64), primary_key=True),
+        Column("position", Integer, primary_key=True),
+        Column("embedding", Vector(), nullable=False))
+
+
+class EmbeddingCache:
+    """Only IDs from the server's user-scoped document query can reach this cache."""
+    def __init__(self, engine):
+        self.engine = engine
+
+    def read(self, doc_id, digest):
+        with self.engine.connect() as conn:
+            if USE_PGVECTOR:
+                rows = conn.scalars(select(vector_rows.c.embedding).where(
+                    vector_rows.c.doc_id == doc_id, vector_rows.c.digest == digest
+                ).order_by(vector_rows.c.position)).all()
+                if rows:
+                    import numpy as np
+                    return np.asarray(rows, dtype="<f4").tobytes()
+                return None
+            return conn.scalar(select(embedding_cache.c.vectors).where(
+                embedding_cache.c.doc_id == doc_id, embedding_cache.c.digest == digest))
+
+    def write(self, doc_id, digest, values):
+        try:
+            with self.engine.begin() as conn:
+                if USE_PGVECTOR:
+                    conn.execute(insert(vector_rows), [
+                        dict(doc_id=doc_id, digest=digest, position=i, embedding=row)
+                        for i, row in enumerate(values)])
+                else:
+                    conn.execute(insert(embedding_cache).values(
+                        doc_id=doc_id, digest=digest, vectors=values.tobytes()))
+        except IntegrityError:
+            # Another scan populated the batch or the document was removed.
+            pass

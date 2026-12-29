@@ -1,0 +1,66 @@
+name: Encoder integration
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '20 3 * * 1'
+  pull_request:
+    paths:
+      - 'matching.py'
+      - 'plagiarism_engine.py'
+      - 'lightweight_model.py'
+      - '.github/workflows/semantic.yml'
+permissions:
+  contents: read
+jobs:
+  real-model:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [onnx, torch]
+    env:
+      SEMANTIC_ENABLED: '1'
+      SEMANTIC_BACKEND: ${{ matrix.backend }}
+      SEMANTIC_ONNX_DIR: /tmp/minilm
+      RUN_SEMANTIC_TEST: '1'
+      OMP_NUM_THREADS: '1'
+      VECTOR_SEARCH: faiss
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements-dev.txt -r requirements-extended.txt
+      - if: matrix.backend == 'onnx'
+        run: |
+          python -m pip install -r requirements-lite.txt
+          python scripts/fetch_onnx_model.py /tmp/minilm
+      - if: matrix.backend == 'torch'
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.16.0+cpu
+          python -m pip install -r requirements.txt
+      - run: python -m pytest -q tests/test_semantic_integration.py tests/test_engine.py
+
+  postgres-cache:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_PASSWORD: local-test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      PGVECTOR_CACHE: '1'
+      DATABASE_URL: postgresql://postgres:local-test@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements-dev.txt pgvector==0.5.1
+      - run: psql "$DATABASE_URL" -c "CREATE EXTENSION IF NOT EXISTS vector"
+      - run: python -m pytest -q tests/test_postgres.py

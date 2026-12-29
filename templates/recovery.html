@@ -1,0 +1,18 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Account recovery · VeriTextAI</title><link rel="stylesheet" href="/static/css/styles.css">
+<body class="auth-page"><main class="auth-card card-glass">
+{% set signed = session.user_id %}
+<h1>{{ 'Verify your recovery email' if signed else 'Reset your password' }}</h1>
+<p role="status">{{ message }}</p>
+{% for confirm in [false,true] %}
+<form method="post">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+{% if not signed %}<label>Username <input name="username" required value="{{ username }}"></label>{% endif %}
+{% if confirm %}<label>Email code <input name="code" required autocomplete="one-time-code"></label>
+{% if not signed %}<label>New password <input type="password" name="password" required minlength="10" maxlength="128"></label>{% endif %}
+{% elif signed %}<label>Email <input type="email" name="email" required></label>
+<label>Current password <input type="password" name="password" required></label>{% endif %}
+<button class="btn btn-primary">{{ 'Confirm' if confirm else 'Send code' }}</button>
+</form>
+{% endfor %}
+<a href="/">Back</a></main></body></html>

@@ -1,0 +1,5 @@
+-r requirements-core.txt
+faiss-cpu==1.16.1
+celery[redis]==5.7.0
+spacy==3.8.21
+pgvector==0.5.1

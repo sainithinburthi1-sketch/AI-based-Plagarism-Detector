@@ -1,0 +1,134 @@
+{
+  "MiniLM PyTorch": {
+    "lexical": {
+      "elapsed_seconds": 0.487,
+      "cases": {
+        "copied": true,
+        "rewritten": false,
+        "unrelated": true,
+        "partial": true,
+        "citation": true,
+        "multi-source": true,
+        "topic overlap": true,
+        "large library": true
+      },
+      "passed": 7
+    },
+    "encoder": {
+      "elapsed_seconds": 3.854,
+      "cases": {
+        "copied": true,
+        "rewritten": true,
+        "unrelated": true,
+        "partial": true,
+        "citation": true,
+        "multi-source": true,
+        "topic overlap": true,
+        "large library": true
+      },
+      "passed": 8
+    },
+    "hybrid": {
+      "elapsed_seconds": 3.924,
+      "cases": {
+        "copied": true,
+        "rewritten": true,
+        "unrelated": true,
+        "partial": true,
+        "citation": true,
+        "multi-source": true,
+        "topic overlap": true,
+        "large library": true
+      },
+      "passed": 8
+    }
+  },
+  "MiniLM ONNX": {
+    "lexical": {
+      "elapsed_seconds": 0.72,
+      "cases": {
+        "copied": true,
+        "rewritten": false,
+        "unrelated": true,
+        "partial": true,
+        "citation": true,
+        "multi-source": true,
+        "topic overlap": true,
+        "large library": true
+      },
+      "passed": 7
+    },
+    "encoder": {
+      "elapsed_seconds": 3.449,
+      "cases": {
+        "copied": true,
+        "rewritten": false,
+        "unrelated": true,
+        "partial": true,
+        "citation": true,
+        "multi-source": true,
+        "topic overlap": true,
+        "large library": true
+      },
+      "passed": 7
+    },
+    "hybrid": {
+      "elapsed_seconds": 4.127,
+      "cases": {
+        "copied": true,
+        "rewritten": true,
+        "unrelated": true,
+        "partial": true,
+        "citation": true,
+        "multi-source": true,
+        "topic overlap": true,
+        "large library": true
+      },
+      "passed": 8
+    }
+  },
+  "Multilingual MiniLM": {
+    "lexical": {
+      "elapsed_seconds": 0.763,
+      "cases": {
+        "copied": true,
+        "rewritten": false,
+        "unrelated": true,
+        "partial": true,
+        "citation": true,
+        "multi-source": true,
+        "topic overlap": true,
+        "large library": true
+      },
+      "passed": 7
+    },
+    "encoder": {
+      "elapsed_seconds": 6.984,
+      "cases": {
+        "copied": true,
+        "rewritten": true,
+        "unrelated": true,
+        "partial": true,
+        "citation": true,
+        "multi-source": true,
+        "topic overlap": true,
+        "large library": true
+      },
+      "passed": 8
+    },
+    "hybrid": {
+      "elapsed_seconds": 7.851,
+      "cases": {
+        "copied": true,
+        "rewritten": true,
+        "unrelated": true,
+        "partial": true,
+        "citation": true,
+        "multi-source": true,
+        "topic overlap": true,
+        "large library": true
+      },
+      "passed": 8
+    }
+  }
+}

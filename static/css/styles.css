@@ -1068,3 +1068,15 @@ textarea:focus {
 :focus-visible { outline:2px solid var(--primary-violet);outline-offset:3px }
 .nav-actions { display:flex;align-items:center;gap:10px;flex-wrap:wrap }
 @media (max-width:800px) { .nav-actions { justify-content:flex-end }.auth-card { padding:24px } }
+
+#batch-list { display:flex; flex-wrap:wrap; gap:.6rem; margin:1rem 0; overflow-wrap:anywhere; }
+#batch-list button, .filename { white-space:normal; overflow-wrap:anywhere; }
+
+/* Keep essential controls legible even when external fonts are blocked. */
+#theme-toggle i::before, .fa-xmark::before {font: 22px/1 system-ui;}
+#theme-toggle .fa-moon::before {content:"☀";}
+#theme-toggle .fa-sun::before {content:"☾";}
+button .fa-xmark::before {content:"×";}
+.logo-icon .fa-shield-halved::before {content:"V";font:bold 20px/1 system-ui;}
+#modal-match-badge {display:inline-block;margin:0 0 12px;}
+.compare-box {min-width:0;overflow-wrap:anywhere;}
