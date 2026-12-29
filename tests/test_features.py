@@ -68,3 +68,48 @@ def test_ocr_pixel_limit(monkeypatch):
     Image.new("RGB", (11, 11)).save(buf, "PNG")
     with pytest.raises(ValueError, match="megapixels"):
         extract_text_from_file(buf, "scan.png")
+
+
+def test_owner_requires_verified_address(app, monkeypatch):
+    app.config.update(MAIL_ENABLED=True, ADMIN_VERIFIED_EMAIL="owner@example.org")
+    messages = []
+    monkeypatch.setattr("accounts.deliver", lambda *args: messages.append(args))
+    c = app.test_client()
+    signin(c, "owner")
+    assert c.get("/admin").status_code == 403
+    c.post("/recovery", data=dict(csrf_token=csrf(c), email="owner@example.org", password="test-password-123"))
+    assert c.get("/admin").status_code == 403
+    c.post("/recovery", data=dict(csrf_token=csrf(c), code=messages[0][2]))
+    assert c.get("/admin").status_code == 200
+
+
+def test_resend_https(monkeypatch):
+    import accounts
+    from types import SimpleNamespace
+    monkeypatch.setenv("RESEND_API_KEY", "dummy")
+    monkeypatch.setenv("RESEND_FROM", "sender@example.org")
+    def accept(pool, method, path, **opts):
+        assert pool.host == "api.resend.com" and path == "/emails" and method == "POST"
+        assert opts["headers"]["Authorization"] == "Bearer dummy"
+        assert not opts["redirect"] and b"recipient@example.org" in opts["body"]
+        return SimpleNamespace(status=200, data=b'{"id":"example"}')
+    monkeypatch.setattr(accounts.urllib3.HTTPSConnectionPool, "request", accept)
+    accounts.deliver("recipient@example.org","test","example","reset your password")
+
+
+def test_saved_recovery_code(app):
+    from bs4 import BeautifulSoup
+    app.config.update(MAIL_ENABLED=False)
+    c = app.test_client()
+    signin(c)
+    response = c.post("/recovery", data=dict(csrf_token=csrf(c),password="test-password-123"))
+    code = BeautifulSoup(response.data, "html.parser").find(id="backup-code").text
+    c.post("/logout",data=dict(csrf_token=csrf(c)))
+    c.get("/recovery")
+    payload = dict(csrf_token=csrf(c),username="tester",password="new-test-password",code=code)
+    assert c.post("/recovery",data=payload).status_code == 302
+    c.get("/recovery")
+    payload["csrf_token"] = csrf(c)
+    assert b"invalid or expired" in c.post("/recovery",data=payload).data
+    assert c.post("/login",data=payload).status_code == 302
+    assert c.get("/admin").status_code == 403

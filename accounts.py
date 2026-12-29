@@ -1,6 +1,8 @@
 """Opt-in verified recovery addresses and an ID-restricted usage dashboard."""
 import hashlib
 import os
+import json
+import urllib3
 import re
 import secrets
 import smtplib
@@ -38,6 +40,19 @@ def save(db, uid, **values):
 
 
 def deliver(address, username, code, action):
+    if os.getenv("RESEND_API_KEY") and os.getenv("RESEND_FROM"):
+        body = {"from":os.environ["RESEND_FROM"], "to":[address],
+                "subject":"VeriTextAI account confirmation",
+                "text":f"Use this code to {action} for {username} within 15 minutes.\n\n{code}\n\n"
+                       "If you did not request this, ignore this email."}
+        with urllib3.HTTPSConnectionPool("api.resend.com", cert_reqs="CERT_REQUIRED") as client:
+            response = client.request("POST", "/emails", body=json.dumps(body).encode(),
+                headers={"Content-Type":"application/json", "User-Agent":"VeriTextAI/3",
+                         "Authorization":"Bearer "+os.environ["RESEND_API_KEY"]},
+                timeout=urllib3.Timeout(connect=3, read=6), redirect=False, retries=False)
+            if response.status != 200 or not json.loads(response.data).get("id"):
+                raise ValueError("Resend did not accept the email")
+        return
     msg = EmailMessage()
     msg["From"], msg["To"] = os.environ["SMTP_FROM"], address
     msg["Subject"] = "VeriTextAI account confirmation"
@@ -56,8 +71,6 @@ def digest(code):
 
 @accounts.route("/recovery", methods=["GET", "POST"])
 def recovery():
-    if not current_app.config["MAIL_ENABLED"]:
-        abort(404)
     uid = session.get("user_id")
     signed_in = bool(uid)
     username = session.get("username") or request.form.get("username", "").strip().casefold()
@@ -68,6 +81,15 @@ def recovery():
         info = profile(user.id) if user else {}
         code = request.form.get("code", "").strip()
         password = request.form.get("password", "")
+        if not current_app.config["MAIL_ENABLED"] and signed_in:
+            if len(password) > 128 or not check_password_hash(user.password_hash, password):
+                return render_template("recovery.html", message="Check your current password."), 400
+            token = secrets.token_urlsafe(32)
+            with engine().begin() as db:
+                save(db, user.id, digest=digest(token), expires=time.time()+90*86400, pending=None)
+            return render_template("recovery.html", backup=token)
+        if not current_app.config["MAIL_ENABLED"] and not code:
+            return render_template("recovery.html", message="Enter your saved recovery code."), 400
         if code:
             if not signed_in and not 10 <= len(password) <= 128:
                 return render_template("recovery.html", message="Choose a 10–128 character password.")
@@ -105,16 +127,30 @@ def recovery():
                          pending=address if signed_in else None)
                 try:
                     deliver(address, username, token, "verify your email" if signed_in else "reset your password")
-                except (OSError, ValueError, KeyError):
+                except (OSError, ValueError, KeyError, urllib3.exceptions.HTTPError):
                     current_app.logger.warning("Account mail delivery failed")
                     if signed_in:
                         message = "Mail delivery failed. Please try later."
     return render_template("recovery.html", message=message, username=username)
 
 
+def is_admin():
+    uid = session.get("user_id")
+    if not uid:
+        return False
+    explicit = current_app.config["ADMIN_USER_ID"]
+    if explicit:
+        return uid == explicit
+    owner = current_app.config.get("ADMIN_VERIFIED_EMAIL")
+    if not owner:
+        return False
+    # The email field is set only after confirming a fresh code from this mailbox.
+    return profile(uid).get("email") == owner
+
+
 @accounts.route("/admin", methods=["GET", "POST"])
 def admin():
-    if session["user_id"] != current_app.config["ADMIN_USER_ID"]:
+    if not is_admin():
         abort(403)
     with engine().begin() as db:
         if request.method == "POST":

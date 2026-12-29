@@ -21,15 +21,15 @@ API_USER_AGENT = "VeriTextAI/2.1 (https://github.com/sainithinburthi1-sketch/AI-
 
 
 def extract_search_queries(text, max_queries=4):
-    candidates = [s for s in split_into_sentences(text) if len(s.split()) >= 6]
+    candidates = [s for s in split_into_sentences(text) if len(s.split()) >= 4]
     if not candidates:
         return []
     count = min(len(candidates), max_queries)
     picked = [candidates[int(i * len(candidates) / count)] for i in range(count)]
     queries = []
     for sentence in picked:
-        words = re.findall(r"\w+", sentence)[:12]
-        if len(words) >= 6:
+        words = re.findall(r"[\w\u0900-\u0963\u0c00-\u0c7f]+", sentence)[:12]
+        if len(words) >= 4:
             queries.append('"' + " ".join(words) + '"')
     return list(dict.fromkeys(queries))
 
@@ -164,79 +164,110 @@ def search_wikipedia(query, max_results=3):
     return docs
 
 
+def search_general(query, backend, max_results=3):
+    from ddgs import DDGS
+    return list(DDGS(timeout=5).text(query, max_results=max_results, backend=backend))
+
+
+def search_crossref(query, max_results=2):
+    params = urlencode({"query.bibliographic": query.strip('"'), "rows": 5,
+                        "select": "title,URL,abstract"})
+    request = Request("https://api.crossref.org/works?" + params,
+                      headers={"User-Agent": API_USER_AGENT, "Accept": "application/json"})
+    with urlopen(request, timeout=6) as response:
+        if response.status != 200 or urlsplit(response.geturl()).hostname != "api.crossref.org":
+            raise ValueError("Unexpected Crossref response")
+        data = response.read(MAX_RESPONSE_BYTES + 1)
+    if len(data) > MAX_RESPONSE_BYTES:
+        raise ValueError("Crossref payload too large")
+    docs = []
+    for item in json.loads(data)["message"]["items"]:
+        url = item.get("URL")
+        title = (item.get("title") or [""])[0]
+        if not title or not _safe_result_url(url) or urlsplit(url).hostname != "doi.org":
+            continue
+        abstract = BeautifulSoup(item.get("abstract") or "", "html.parser").get_text(" ", strip=True)
+        if not abstract and len(title.split()) < 4:
+            continue
+        docs.append({"id":url, "url":url, "name":title[:250], "type":"web", "provider":"Crossref",
+                     "text":(title + "\n\n" + abstract)[:MAX_PAGE_CHARS],
+                     "coverage":"title_and_abstract" if abstract else "title_only"})
+    return docs[:max_results]
+
+
+def page_document(provider, url, item):
+    content = fetch_webpage_content(url)
+    snippet = str(item.get("body") or item.get("snippet") or "").strip()
+    coverage = "page_excerpt"
+    if not content or len(content.split()) < 20:
+        content = snippet
+        coverage = "search_snippet"
+    elif snippet and snippet not in content:
+        content = snippet + "\n\n" + content
+        coverage = "page_excerpt_and_snippet"
+    if content:
+        return {"id":url, "name":str(item.get("title") or urlsplit(url).hostname)[:250],
+                "text":content[:MAX_PAGE_CHARS], "type":"web", "url":url,
+                "coverage":coverage, "provider":provider}
+
+
 def search_online_sources(query_text, max_queries=4, max_pages=6):
     queries = extract_search_queries(query_text, max_queries)
-    found, fallback_docs = {}, {}
-    failures, provider_errors = 0, {"DuckDuckGo": 0, "Wikipedia": 0}
-    for query in queries:
-        if len(found) + len(fallback_docs) >= max_pages:
-            break
-        try:
-            items = search_duckduckgo(query, max_results=3)
-        except Exception:
-            provider_errors["DuckDuckGo"] += 1
-            items = []
-        valid_items = []
-        for item in items:
-            url = item.get("href") or item.get("url")
-            if url and _safe_result_url(url):
-                valid_items.append((url, item))
-        if valid_items:
-            for url, item in valid_items:
-                if len(found) + len(fallback_docs) >= max_pages:
-                    break
-                found.setdefault(url, item)
-            continue
-        # DuckDuckGo may be unavailable on hosted servers; use a separate
-        # documented public source provider rather than pretending to find matches.
-        try:
-            fallback = search_wikipedia(query, max_results=min(3, max_pages - len(found) - len(fallback_docs)))
-        except Exception:
-            provider_errors["Wikipedia"] += 1
-            failures += 1
-            fallback = []
-        for doc in fallback:
-            if doc["url"] not in found:
-                fallback_docs.setdefault(doc["url"], doc)
-
-    docs = list(fallback_docs.values())
-    with ThreadPoolExecutor(max_workers=3) as executor:
-        pending = {executor.submit(fetch_webpage_content, url): url for url in found}
-        for future in as_completed(pending):
-            url = pending[future]
-            item = found[url]
+    candidates, errors = {}, {}
+    successful = set()
+    # Give each independent provider a bounded share of the source budget.
+    # Only the selected phrases leave the server, never the entire file.
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        tasks = {}
+        for i, query in enumerate(queries):
+            jobs = {"DuckDuckGo": (search_duckduckgo, query, 3)}
+            if i == 0:
+                jobs.update({"Brave": (search_general, query, "brave"),
+                             "Yahoo": (search_general, query, "yahoo"),
+                             "Crossref": (search_crossref, query),
+                             "Wikipedia": (search_wikipedia, query, 2)})
+            elif i == 1:
+                jobs["Yahoo"] = (search_general, query, "yahoo")
+                jobs["Wikipedia"] = (search_wikipedia, query, 1)
+            for provider, (fn, *args) in jobs.items():
+                tasks[pool.submit(fn, *args)] = (provider, i)
+        for future, (provider, i) in tasks.items():
+            errors.setdefault(provider, 0)
             try:
-                content = future.result()
+                for item in future.result():
+                    url = item.get("href") or item.get("url")
+                    if _safe_result_url(url):
+                        candidates.setdefault(provider, {}).setdefault(url, item)
+                        successful.add(i)
             except Exception:
-                content = ""
-            coverage = "page_excerpt"
-            if not content or len(content.split()) < 20:
-                content = item.get("body") or item.get("snippet") or ""
-                coverage = "search_snippet"
-            if content:
-                docs.append({"id": url, "name": str(item.get("title") or urlsplit(url).hostname)[:250],
-                             "text": content[:MAX_PAGE_CHARS], "type": "web", "url": url,
-                             "coverage": coverage, "provider": "DuckDuckGo"})
-    # If search returned links but no readable page or snippet, still try
-    # the official API once, subject to the same bounded query and result limits.
-    if not docs and found and queries:
-        try:
-            docs = search_wikipedia(queries[0], max_results=min(3, max_pages))
-        except Exception:
-            provider_errors["Wikipedia"] += 1
-            failures += 1
-    docs = sorted(docs, key=lambda doc: doc["url"])[:max_pages]
-    providers = sorted({doc["provider"] for doc in docs})
-    if providers == ["Wikipedia"]:
-        note = "General web search returned no usable sources; English Wikipedia API excerpts and snippets were checked instead. Coverage is limited to these sources."
-    elif "Wikipedia" in providers:
-        note = "Checked selected general web results and English Wikipedia API excerpts or snippets. Coverage is limited to the returned sources."
-    elif docs:
-        note = "Checked selected general web page excerpts or search snippets. Coverage does not include the entire internet."
+                errors[provider] += 1
+        selected = {}
+        groups = [list(group.items()) for group in candidates.values()]
+        for rank in range(max_pages):
+            for provider, group in zip(candidates, groups):
+                if rank < len(group) and len(selected) < max_pages:
+                    url, item = group[rank]
+                    if url not in selected:
+                        if provider in {"Wikipedia","Crossref"}:
+                            selected[url] = item
+                        else:
+                            selected[url] = pool.submit(page_document, provider, url, item)
+        docs = []
+        for result in selected.values():
+            try:
+                doc = result if isinstance(result, dict) else result.result()
+                if doc:
+                    docs.append(doc)
+            except Exception:
+                continue
+    providers = sorted({d["provider"] for d in docs})
+    if not queries:
+        note = "Use a sentence with at least four words for online checking."
+    elif not docs:
+        note = "No usable online sources were returned. Online originality cannot be assessed."
     else:
-        note = "No usable online sources were returned by the search providers; online originality cannot be assessed."
-    return docs, {"status": "limited" if docs else "unavailable", "queries": len(queries),
-                  "query_failures": failures, "pages": len(docs),
-                  "snippets": sum("snippet" in d["coverage"] for d in docs),
-                  "providers": providers, "provider_errors": provider_errors,
-                  "note": note}
+        note = "Compared " + ", ".join(providers) + ". Coverage is limited to the listed excerpts, snippets or titles."
+    return docs, {"status":"limited" if docs else "unavailable", "queries":len(queries),
+                  "query_failures":len(queries) - len(successful), "pages":len(docs),
+                  "snippets":sum("snippet" in d["coverage"] for d in docs),
+                  "providers":providers, "provider_errors":errors, "note":note}

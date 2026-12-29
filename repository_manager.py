@@ -53,6 +53,9 @@ class Repository:
                 cursor.close()
         if USE_PGVECTOR and self.engine.dialect.name != "postgresql":
             raise ValueError("PGVECTOR_CACHE requires PostgreSQL and the vector extension.")
+        if AUTO_VECTOR:
+            with self.engine.begin() as conn:
+                conn.exec_driver_sql("CREATE EXTENSION IF NOT EXISTS vector")
         metadata.create_all(self.engine)
 
     @staticmethod
@@ -154,7 +157,8 @@ embedding_cache = Table("embedding_cache", metadata,
     Column("vectors", LargeBinary, nullable=False))
 
 
-USE_PGVECTOR = os.getenv("PGVECTOR_CACHE") == "1"
+AUTO_VECTOR = os.getenv("PGVECTOR_CACHE") == "auto" and os.getenv("DATABASE_URL", "").startswith("postgres")
+USE_PGVECTOR = os.getenv("PGVECTOR_CACHE") == "1" or AUTO_VECTOR
 if USE_PGVECTOR:
     from pgvector.sqlalchemy import Vector
     vector_rows = Table("reference_vectors", metadata,

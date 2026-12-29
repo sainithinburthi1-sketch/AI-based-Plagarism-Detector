@@ -18,7 +18,7 @@ from werkzeug.utils import secure_filename
 from document_parser import MAX_UPLOAD_BYTES, extract_text_from_file, validate_text
 from plagiarism_engine import compare_documents
 from repository_manager import Repository, EmbeddingCache, stats
-from accounts import accounts, profile
+from accounts import accounts, profile, is_admin
 from itsdangerous import URLSafeTimedSerializer, BadData
 from reports import make_pdf_report
 from web_searcher import search_online_sources
@@ -41,8 +41,11 @@ def create_app(config=None):
                       ENABLE_WEB_SEARCH=os.getenv("ENABLE_WEB_SEARCH", "1") == "1",
                       SEMANTIC_ENABLED=os.getenv("SEMANTIC_ENABLED", "1") == "1")
     app.config.update(ADMIN_USER_ID=os.getenv("ADMIN_USER_ID"),
-                      MAIL_ENABLED=bool(os.getenv("SMTP_HOST") and os.getenv("SMTP_FROM")),
+                      MAIL_ENABLED=bool((os.getenv("SMTP_HOST") and os.getenv("SMTP_FROM")) or
+                                        (os.getenv("RESEND_API_KEY") and os.getenv("RESEND_FROM"))),
                       QUEUE_ENABLED=bool(os.getenv("REDIS_URL")))
+    app.config["ADMIN_VERIFIED_EMAIL"] = os.getenv("ADMIN_VERIFIED_EMAIL")
+    app.jinja_env.globals["is_admin"] = is_admin
     app.register_blueprint(accounts)
     if config:
         app.config.update(config)
@@ -97,16 +100,20 @@ def create_app(config=None):
             if state.get("disabled") or state.get("generation") != session.get("generation"):
                 session.clear()
                 return (jsonify(error="Sign in again."), 401) if is_api else redirect(url_for("login"))
-        if request.endpoint == "accounts.recovery" and not app.config["MAIL_ENABLED"]:
-            return "Email recovery is unavailable.", 404
         if request.method not in {"GET", "HEAD", "OPTIONS"}:
             token = request.headers.get("X-CSRF-Token") if is_api else request.form.get("csrf_token", "")
             if not isinstance(token, str) or not token.isascii() or len(token) > 128 or not hmac.compare_digest(token, csrf_token()):
                 return (jsonify(error="Invalid CSRF token. Refresh and retry."), 403) if is_api else ("Invalid CSRF token. Reload this page.", 403)
         if request.endpoint in {"login", "register", "accounts.recovery"} and request.method == "POST":
+            if request.endpoint == "accounts.recovery" and not request.form.get("code"):
+                target = session.get("username") or request.form.get("username","").strip().casefold()
+                if limited(("recovery", target), 3, 900) or limited(("mail",), 15, 3600):
+                    return "Too many email requests. Please try later.", 429
             if limited(("auth", request.remote_addr), 12, 60):
                 return "Too many attempts. Please try again in a minute.", 429
-        if is_api and limited(("api", session.get("user_id")), 60, 60):
+        if request.endpoint == "job_status" and limited(("poll", session.get("user_id")), 45, 60):
+            return jsonify(error="Poll less frequently."), 429
+        if is_api and request.endpoint != "job_status" and limited(("api", session.get("user_id")), 60, 60):
             return jsonify(error="Too many requests. Please try again shortly."), 429
         if request.endpoint == "check_plagiarism" and limited(("scan", session.get("user_id")), 6, 60):
             return jsonify(error="Scan limit reached. Please wait a minute."), 429
@@ -244,7 +251,7 @@ def create_app(config=None):
             return jsonify(error="Queue disabled."), 404
         from jobs import queue
         try:
-            uid, job_id = tickets.loads(ticket, max_age=1800)
+            uid, job_id = tickets.loads(ticket, max_age=1500)
         except BadData:
             return jsonify(error="Invalid or expired job."), 404
         if uid != session["user_id"]:
@@ -351,6 +358,9 @@ def create_app(config=None):
 
 
 app = create_app()
+if os.getenv("EMBED_WORKER") == "1":
+    from jobs import start_worker
+    start_worker()
 
 if __name__ == "__main__":
     app.run(host="127.0.0.1", port=int(os.getenv("PORT", "5000")), debug=False)

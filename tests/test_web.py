@@ -52,6 +52,7 @@ def test_wikipedia_fallback_and_provider_reporting(monkeypatch):
 
 
 def test_wikipedia_relaxes_when_phrase_not_found(monkeypatch):
+    monkeypatch.setattr(web, "search_wikipedia", real_wikipedia)
     calls = []
     def search(query, limit):
         calls.append(query)
@@ -84,3 +85,24 @@ def test_wikimedia_response_is_labeled_and_restricted(monkeypatch):
     assert docs[0]["coverage"] == "wikipedia_excerpt_and_snippet"
     assert docs[0]["provider"] == "Wikipedia"
     assert "Earth has a moon." in docs[0]["text"] and "<span" not in docs[0]["text"]
+
+
+real_wikipedia = web.search_wikipedia
+
+@pytest.fixture(autouse=True)
+def offline(monkeypatch):
+    monkeypatch.setattr(web, "search_general", lambda *a, **k: [])
+    monkeypatch.setattr(web, "search_crossref", lambda *a, **k: [])
+    monkeypatch.setattr(web, "search_wikipedia", lambda *a, **k: [])
+
+
+def test_general_provider_recovers(monkeypatch):
+    def fail(*args, **kwargs):
+        raise TimeoutError()
+    monkeypatch.setattr(web, "search_duckduckgo", fail)
+    monkeypatch.setattr(web, "search_general", lambda q, name: [
+        {"href":"https://example.org/test", "title":"Example", "body":"A sentence about rice."}])
+    monkeypatch.setattr(web, "fetch_webpage_content", lambda u: "")
+    docs, info = web.search_online_sources("A sentence about rice.")
+    assert len(docs) == 1 and info["providers"] == ["Brave"]
+    assert info["provider_errors"]["DuckDuckGo"] == 1 and info["snippets"] == 1
