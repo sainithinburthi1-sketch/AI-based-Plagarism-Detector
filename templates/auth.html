@@ -19,5 +19,6 @@
   </form>
   {% if mode == 'register' %}<p>Already registered? <a href="{{ url_for('login') }}">Sign in</a></p>
   {% elif config.ALLOW_REGISTRATION %}<p>New here? <a href="{{ url_for('register') }}">Create an account</a></p>{% endif %}
+  {% if mode == 'login' and config.MAIL_ENABLED %}<p><a href="/recovery">Forgot password?</a></p>{% endif %}
   <small>Similarity results are screening evidence, not a verdict on plagiarism.</small>
 </main></body></html>

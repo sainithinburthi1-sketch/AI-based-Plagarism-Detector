@@ -1,0 +1,9 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Administration · VeriTextAI</title><link rel="stylesheet" href="/static/css/styles.css">
+<body><main class="main-content"><a href="/">Return to dashboard</a>
+<h1>Account usage</h1><p>{{ rows|length }} accounts · {{ rows|sum(attribute='docs') }} references · {{ rows|sum(attribute='scans') }} retained scans</p>
+<table><tr><th>Username</th><th>References</th><th>Retained scans</th><th>Access</th></tr>
+{% for row in rows %}<tr><td>{{ row.username }}</td><td>{{ row.docs }}</td><td>{{ row.scans }}</td><td>
+{% if row.id != session.user_id %}<form method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+<input type="hidden" name="uid" value="{{ row.id }}"><button class="btn btn-secondary" name="disabled" value="{{ 0 if row.disabled else 1 }}">{{ 'Enable' if row.disabled else 'Suspend' }}</button></form>{% else %}Administrator{% endif %}
+</td></tr>{% endfor %}</table></main></body></html>

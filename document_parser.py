@@ -1,4 +1,4 @@
-"""Bounded document extraction. Only TXT, PDF and Office Open XML are accepted."""
+"""Bounded document extraction. Includes OCR for images and scanned pages."""
 import io
 import os
 import re
@@ -9,7 +9,7 @@ MAX_UPLOAD_BYTES = 16 * 1024 * 1024
 MAX_TEXT_CHARS = 50_000
 MAX_PDF_PAGES = 100
 MAX_DOCX_EXPANDED = 32 * 1024 * 1024
-ALLOWED_EXTENSIONS = {".txt", ".pdf", ".docx"}
+ALLOWED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".txt", ".pdf", ".docx"}
 
 
 def clean_text(text):
@@ -67,9 +67,14 @@ def parse_pdf(data):
         if size > MAX_TEXT_CHARS:
             raise ValueError("Extracted PDF text is too long. Split the document.")
         parts.append(text)
+    missing = [i for i, part in enumerate(parts) if not part.strip()]
+    if missing:
+        from ocr import pdf_text
+        for i, content in zip(missing, pdf_text(data, missing), strict=True):
+            parts[i] = content
     text = "\n".join(parts)
     if not text.strip():
-        raise ValueError("This PDF has no selectable text. Run OCR first and upload the text-based PDF.")
+        raise ValueError("This PDF has no selectable text. OCR found no readable text.")
     return text
 
 
@@ -93,9 +98,12 @@ def extract_text_from_file(file_obj, filename=None):
     name = filename or getattr(file_obj, "filename", None) or str(file_obj)
     ext = Path(name).suffix.lower()
     if ext not in ALLOWED_EXTENSIONS:
-        raise ValueError("Only TXT, PDF and DOCX are supported. Convert legacy DOC files to DOCX first.")
+        raise ValueError("Only TXT, PDF, PNG, JPEG and DOCX are supported. Convert legacy DOC files to DOCX first.")
     data = _read(file_obj)
     try:
+        if ext in {".png", ".jpg", ".jpeg"}:
+            from ocr import image_text
+            return validate_text(image_text(data))
         text = {".txt": parse_txt, ".pdf": parse_pdf, ".docx": parse_docx}[ext](data)
         return validate_text(text)
     except ValueError:

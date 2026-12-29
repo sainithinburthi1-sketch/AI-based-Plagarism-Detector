@@ -17,7 +17,9 @@ from werkzeug.utils import secure_filename
 
 from document_parser import MAX_UPLOAD_BYTES, extract_text_from_file, validate_text
 from plagiarism_engine import compare_documents
-from repository_manager import Repository, stats
+from repository_manager import Repository, EmbeddingCache, stats
+from accounts import accounts, profile
+from itsdangerous import URLSafeTimedSerializer, BadData
 from reports import make_pdf_report
 from web_searcher import search_online_sources
 
@@ -38,6 +40,10 @@ def create_app(config=None):
                       DEMO_MODE=os.getenv("DEMO_MODE", "0") == "1",
                       ENABLE_WEB_SEARCH=os.getenv("ENABLE_WEB_SEARCH", "1") == "1",
                       SEMANTIC_ENABLED=os.getenv("SEMANTIC_ENABLED", "1") == "1")
+    app.config.update(ADMIN_USER_ID=os.getenv("ADMIN_USER_ID"),
+                      MAIL_ENABLED=bool(os.getenv("SMTP_HOST") and os.getenv("SMTP_FROM")),
+                      QUEUE_ENABLED=bool(os.getenv("REDIS_URL")))
+    app.register_blueprint(accounts)
     if config:
         app.config.update(config)
     if app.config["DATABASE_URL"].startswith("sqlite:///"):
@@ -46,6 +52,7 @@ def create_app(config=None):
             Path(path).parent.mkdir(parents=True, exist_ok=True)
     repo = Repository(app.config["DATABASE_URL"])
     app.extensions["repository"] = repo
+    tickets = URLSafeTimedSerializer(app.secret_key, salt="scan-job")
     hits, lock = defaultdict(deque), threading.Lock()
 
     def csrf_token():
@@ -80,16 +87,23 @@ def create_app(config=None):
         if request.endpoint in {"static", "health"}:
             return
         is_api = request.path.startswith("/api/")
-        if request.endpoint not in {"login", "register"} and not session.get("user_id"):
+        if request.endpoint not in {"login", "register", "accounts.recovery"} and not session.get("user_id"):
             return (jsonify(error="Sign in first."), 401) if is_api else redirect(url_for("login"))
         if session.get("user_id") and not repo.has_user(session["user_id"]):
             session.clear()
             return (jsonify(error="Sign in first."), 401) if is_api else redirect(url_for("login"))
+        if session.get("user_id"):
+            state = profile(session["user_id"])
+            if state.get("disabled") or state.get("generation") != session.get("generation"):
+                session.clear()
+                return (jsonify(error="Sign in again."), 401) if is_api else redirect(url_for("login"))
+        if request.endpoint == "accounts.recovery" and not app.config["MAIL_ENABLED"]:
+            return "Email recovery is unavailable.", 404
         if request.method not in {"GET", "HEAD", "OPTIONS"}:
             token = request.headers.get("X-CSRF-Token") if is_api else request.form.get("csrf_token", "")
             if not isinstance(token, str) or not token.isascii() or len(token) > 128 or not hmac.compare_digest(token, csrf_token()):
                 return (jsonify(error="Invalid CSRF token. Refresh and retry."), 403) if is_api else ("Invalid CSRF token. Reload this page.", 403)
-        if request.endpoint in {"login", "register"} and request.method == "POST":
+        if request.endpoint in {"login", "register", "accounts.recovery"} and request.method == "POST":
             if limited(("auth", request.remote_addr), 12, 60):
                 return "Too many attempts. Please try again in a minute.", 429
         if is_api and limited(("api", session.get("user_id")), 60, 60):
@@ -123,6 +137,10 @@ def create_app(config=None):
 
     def sign_in(user):
         session.clear()
+        state = profile(user["id"])
+        if state.get("disabled"):
+            return render_template("auth.html", mode="login", error="Account suspended."), 403
+        session["generation"] = state.get("generation")
         session["user_id"] = user["id"]
         session["username"] = user["username"]
         session.permanent = True
@@ -194,9 +212,56 @@ def create_app(config=None):
             raise ValueError("Thresholds must satisfy 0 < paraphrase < near-copy <= 100%.")
         return local, web, exact / 100, para / 100, fallback / 100
 
+    def scan(user_id, filename, query, settings):
+        local, web, exact, para, fallback = settings
+        start = time.monotonic()
+        reference_docs = repo.references(user_id) if local else []
+        local_count = len(reference_docs)
+        coverage = {"status": "disabled", "pages": 0, "queries": 0, "query_failures": 0,
+                    "snippets": 0, "note": "Online search was not requested."}
+        if web:
+            try:
+                web_docs, coverage = search_online_sources(query)
+                reference_docs.extend(web_docs)
+            except Exception:
+                coverage.update(status="unavailable", note="Online search failed. No web sources could be compared.")
+        result = compare_documents(query, reference_docs, exact, para, use_semantic=app.config["SEMANTIC_ENABLED"], fallback_threshold=fallback, cache=EmbeddingCache(repo.engine))
+        if web and result["analysis_status"] == "compared":
+            result["analysis_status"] = "partial"
+        result.update(scan_id=uuid4().hex, filename=filename, word_count=len(query.split()),
+                      char_count=len(query), processing_time_sec=round(time.monotonic() - start, 2),
+                      timestamp=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                      local_document_count=local_count, web_coverage=coverage,
+                      disclaimer="Similarity against available sources is not proof of plagiarism or originality.")
+        repo.save_scan(user_id, result)
+        return result
+
+    app.extensions["scan"] = scan
+
+    @app.get("/api/jobs/<ticket>")
+    def job_status(ticket):
+        if not app.config["QUEUE_ENABLED"]:
+            return jsonify(error="Queue disabled."), 404
+        from jobs import queue
+        try:
+            uid, job_id = tickets.loads(ticket, max_age=1800)
+        except BadData:
+            return jsonify(error="Invalid or expired job."), 404
+        if uid != session["user_id"]:
+            return jsonify(error="Invalid job."), 404
+        job = queue.AsyncResult(job_id)
+        if not job.ready():
+            return jsonify(pending=True), 202
+        if not job.successful():
+            return jsonify(error="Scan failed."), 500
+        outcome = job.result
+        if "error" in outcome:
+            return jsonify(outcome), 400
+        saved = repo.get_scan(uid, outcome["scan_id"])
+        return jsonify(saved) if saved else (jsonify(error="Scan expired."), 404)
+
     @app.post("/api/check")
     def check_plagiarism():
-        start = time.monotonic()
         user_id = session["user_id"]
         try:
             data = request.get_json() if request.is_json else request.form
@@ -213,26 +278,13 @@ def create_app(config=None):
                     raise ValueError("Filename must be text.")
                 filename = raw_name[:255]
                 query = validate_text(data.get("text", ""))
-            reference_docs = repo.references(user_id) if local else []
-            local_count = len(reference_docs)
-            coverage = {"status": "disabled", "pages": 0, "queries": 0, "query_failures": 0,
-                        "snippets": 0, "note": "Online search was not requested."}
-            if web:
-                try:
-                    web_docs, coverage = search_online_sources(query)
-                    reference_docs.extend(web_docs)
-                except Exception:
-                    coverage.update(status="unavailable", note="Online search failed. No web sources could be compared.")
-            result = compare_documents(query, reference_docs, exact, para, use_semantic=app.config["SEMANTIC_ENABLED"], fallback_threshold=fallback)
-            if web and result["analysis_status"] == "compared":
-                result["analysis_status"] = "partial"
-            result.update(scan_id=uuid4().hex, filename=filename, word_count=len(query.split()),
-                          char_count=len(query), processing_time_sec=round(time.monotonic() - start, 2),
-                          timestamp=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                          local_document_count=local_count, web_coverage=coverage,
-                          disclaimer="Similarity against available sources is not proof of plagiarism or originality.")
-            repo.save_scan(user_id, result)
-            return jsonify(result)
+            settings = (local, web, exact, para, fallback)
+            if app.config["QUEUE_ENABLED"] and boolean(data, "background", False):
+                from jobs import run_scan
+                job = run_scan.apply_async(args=(user_id, filename, query, settings, session.get("generation")),
+                                          argsrepr="(private scan)", expires=900)
+                return jsonify(ticket=tickets.dumps([user_id, job.id])), 202
+            return jsonify(scan(user_id, filename, query, settings))
         except ValueError as exc:
             return jsonify(error=str(exc)), 400
 

@@ -4,7 +4,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const $ = id => document.getElementById(id);
   const tabs = [...document.querySelectorAll(".nav-tab")];
   const csrf = document.querySelector('meta[name="csrf-token"]').content;
-  let selectedFile = null, mode = "file", result = null, scanning = false, lastFocus = null;
+  let selectedFiles = [], mode = "file", result = null, scanning = false, lastFocus = null;
 
   const show = (el, visible) => el.classList.toggle("hidden", !visible);
   const set = (id, text) => { $(id).textContent = text; };
@@ -37,7 +37,7 @@ document.addEventListener("DOMContentLoaded", () => {
     tabs.forEach(tab => tab.classList.toggle("active", tab.dataset.tab === name));
     document.querySelectorAll(".tab-pane").forEach(p => p.classList.toggle("active", p.id === name + "-tab"));
     if (name === "repository") loadLibrary();
-    if (name === "history") loadHistory();
+    if (name === "history") { show($("batch-list"), false); loadHistory(); }
   }
   tabs.forEach(tab => tab.addEventListener("click", () => {
     if (!tab.disabled) switchTab(tab.dataset.tab);
@@ -67,25 +67,29 @@ document.addEventListener("DOMContentLoaded", () => {
   $("btn-mode-text").onclick = () => inputMode("text");
   $("btn-browse-file").onclick = () => $("file-input").click();
   function checkFile(file) {
-    if (!file || !/\.(txt|pdf|docx)$/i.test(file.name)) throw new Error("Select a TXT, PDF or DOCX file.");
+    if (!file || !/\.(txt|pdf|docx|png|jpe?g)$/i.test(file.name)) throw new Error("Select a TXT, PDF, DOCX, PNG or JPEG file.");
     if (!file.size || file.size > 16 * 1024 * 1024 - 1024) throw new Error("File is empty or too large (16 MB request limit).");
   }
-  function chooseFile(file) {
+  function chooseFile(files) {
     try {
-      checkFile(file); selectedFile = file;
+      const items = Array.from(files);
+      if (items.length > 5) throw new Error("Choose up to five files.");
+      items.forEach(checkFile);
+      selectedFiles = items;
+      const file = {name:items.map(item => item.name).join(", "), size:items.reduce((sum,item)=>sum+item.size,0)};
       set("preview-filename", file.name); set("preview-filesize", readable(file.size));
       show($("file-preview"), true); show($("dropzone-area").querySelector(".dropzone-content"), false);
     } catch (err) { error(err); }
   }
-  $("file-input").onchange = () => { if ($("file-input").files.length) chooseFile($("file-input").files[0]); };
+  $("file-input").onchange = () => { if ($("file-input").files.length) chooseFile($("file-input").files); };
   $("btn-remove-file").onclick = () => {
-    selectedFile = null; $("file-input").value = "";
+    selectedFiles = []; $("file-input").value = "";
     show($("file-preview"), false); show($("dropzone-area").querySelector(".dropzone-content"), true);
   };
   ["dragenter", "dragover", "dragleave", "drop"].forEach(name => $("dropzone-area").addEventListener(name, event => {
     event.preventDefault(); event.stopPropagation();
     $("dropzone-area").classList.toggle("dragover", name === "dragenter" || name === "dragover");
-    if (name === "drop" && event.dataTransfer.files.length) chooseFile(event.dataTransfer.files[0]);
+    if (name === "drop" && event.dataTransfer.files.length) chooseFile(event.dataTransfer.files);
   }));
   $("text-input").oninput = () => {
     const text = $("text-input").value.trim();
@@ -114,7 +118,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (scanning) return;
     try {
       const data = new FormData();
-      if (mode === "file") { checkFile(selectedFile); data.append("file", selectedFile); }
+      if (mode === "file") { checkFile(selectedFiles[0]); }
       else {
         const text = $("text-input").value.trim();
         if (!text) throw new Error("Paste text to analyze.");
@@ -130,8 +134,34 @@ document.addEventListener("DOMContentLoaded", () => {
       scanning = true; $("btn-run-check").disabled = true;
       $("tab-results-btn").disabled = false; switchTab("results");
       show($("loading-overlay"), true); show($("results-content"), false);
-      result = await api("/api/check", {method:"POST", body:data});
-      render(result);
+      const files = mode === "file" ? selectedFiles : [null];
+      const list = $("batch-list");
+      list.replaceChildren();
+      show(list, files.length > 1);
+      data.append("background", "true");
+      result = null;
+      for (const [index, file] of files.entries()) {
+        set("loading-status-text", "Analyzing " + (index + 1) + " of " + files.length);
+        if (file) data.set("file", file);
+        try {
+          let output = await api("/api/check", {method:"POST", body:data});
+          const ticket = output.ticket;
+          if (ticket) {
+            do {
+              await new Promise(resolve => setTimeout(resolve, 2000));
+              output = await api("/api/jobs/" + encodeURIComponent(ticket));
+            } while (output.pending);
+          }
+          const entry = make("button", output.filename + " · " + pct(output.overall_score), "btn btn-secondary");
+          entry.onclick = () => { result = output; render(output); };
+          list.append(entry);
+          result = output;
+        } catch (failure) {
+          if (files.length === 1) throw failure;
+          list.append(make("p", file.name + " · " + failure.message));
+        }
+      }
+      if (result) render(result);
     } catch (err) {
       error(err); switchTab("checker");
       $("tab-results-btn").disabled = !result;
@@ -157,6 +187,9 @@ document.addEventListener("DOMContentLoaded", () => {
     });
     const engine = data.engine === "hybrid" ? "Semantic + lexical model" : data.engine === "tfidf" ? "TF-IDF lexical fallback (paraphrase detection limited)" : "No comparison";
     let message = data.analysis_status === "insufficient_sources" ? "No usable reference sources. Originality cannot be assessed." : engine + " · " + data.reference_sentences + " reference chunks compared.";
+    if (data.documents_compared != null) message += " Documents compared: " + data.documents_compared + " of " + data.reference_count + ".";
+    const hints = data.sentence_results.filter(item => item.citation_hint).length;
+    if (hints) message += " " + hints + " possible citation(s) marked [cite]. Verify attribution manually. Scores include these chunks.";
     if (data.references_truncated) message += " Reference limit reached; results cover only part of the library.";
     if (data.web_coverage.status !== "disabled") message += " Web: " + data.web_coverage.pages + " sources (" + data.web_coverage.snippets + " include snippets). " + (data.web_coverage.note || "Coverage is limited.");
     message += " " + data.disclaimer + " Detected text share is the word share of flagged chunks, not a probability.";
@@ -167,7 +200,7 @@ document.addEventListener("DOMContentLoaded", () => {
     $("sentence-highlight-box").replaceChildren();
     data.sentence_results.forEach(s => {
       const flagged = s.status === "exact" || s.status === "paraphrased";
-      const el = make(flagged ? "button" : "span", s.text + " ", "sent-highlight " + s.status);
+      const el = make(flagged ? "button" : "span", s.text + (s.citation_hint ? " [cite] " : " "), "sent-highlight " + s.status);
       if (flagged) { el.type = "button"; el.title = s.match_kind.replaceAll("_", " ") + " · " + pct(s.similarity); el.onclick = () => openInspector(s); }
       $("sentence-highlight-box").append(el, document.createTextNode(" "));
     });

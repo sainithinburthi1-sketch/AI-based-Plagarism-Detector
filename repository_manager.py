@@ -142,3 +142,30 @@ def stats(files):
     return {"total_files": len(files), "total_words": sum(f["word_count"] for f in files),
             "total_sentences": sum(f["sentence_count"] for f in files),
             "total_size_mb": round(sum(f["size_bytes"] for f in files) / 1024 ** 2, 2)}
+
+
+from sqlalchemy import LargeBinary
+
+embedding_cache = Table("embedding_cache", metadata,
+    Column("doc_id", String(32), ForeignKey("documents.id", ondelete="CASCADE"), primary_key=True),
+    Column("digest", String(64), primary_key=True),
+    Column("vectors", LargeBinary, nullable=False))
+
+
+class EmbeddingCache:
+    """Only IDs from the server's user-scoped document query can reach this cache."""
+    def __init__(self, engine):
+        self.engine = engine
+
+    def read(self, doc_id, digest):
+        with self.engine.connect() as conn:
+            return conn.scalar(select(embedding_cache.c.vectors).where(
+                embedding_cache.c.doc_id == doc_id, embedding_cache.c.digest == digest))
+
+    def write(self, doc_id, digest, data):
+        try:
+            with self.engine.begin() as conn:
+                conn.execute(insert(embedding_cache).values(doc_id=doc_id, digest=digest, vectors=data))
+        except IntegrityError:
+            # Another scan populated the batch or the document was removed.
+            pass

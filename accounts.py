@@ -1,0 +1,132 @@
+"""Opt-in verified recovery addresses and an ID-restricted usage dashboard."""
+import hashlib
+import os
+import re
+import secrets
+import smtplib
+import ssl
+import time
+from email.message import EmailMessage
+
+from flask import Blueprint, abort, current_app, redirect, render_template, request, session, url_for
+from sqlalchemy import Boolean, Column, Float, ForeignKey, String, Table, func, insert, select, update
+from werkzeug.security import check_password_hash, generate_password_hash
+
+from repository_manager import documents, metadata, scans, users
+
+profiles = Table("profiles", metadata,
+    Column("uid", String(32), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
+    Column("email", String(254)), Column("pending", String(254)),
+    Column("digest", String(64)), Column("expires", Float),
+    Column("disabled", Boolean, default=False), Column("generation", String(32)))
+
+accounts = Blueprint("accounts", __name__)
+
+
+def engine():
+    return current_app.extensions["repository"].engine
+
+
+def profile(uid):
+    with engine().connect() as db:
+        return db.execute(select(profiles).where(profiles.c.uid == uid)).mappings().first() or {}
+
+
+def save(db, uid, **values):
+    if not db.execute(update(profiles).where(profiles.c.uid == uid).values(**values)).rowcount:
+        db.execute(insert(profiles).values(uid=uid, **values))
+
+
+def deliver(address, username, code, action):
+    msg = EmailMessage()
+    msg["From"], msg["To"] = os.environ["SMTP_FROM"], address
+    msg["Subject"] = "VeriTextAI account confirmation"
+    msg.set_content(f"Use this code to {action} for {username} within 15 minutes.\n\n{code}\n\n"
+                    "If you did not request this, ignore this email.")
+    with smtplib.SMTP_SSL(os.environ["SMTP_HOST"], int(os.getenv("SMTP_PORT", "465")),
+                          context=ssl.create_default_context(), timeout=8) as smtp:
+        if os.getenv("SMTP_USER"):
+            smtp.login(os.environ["SMTP_USER"], os.environ["SMTP_PASSWORD"])
+        smtp.send_message(msg)
+
+
+def digest(code):
+    return hashlib.sha256(code.encode()).hexdigest()
+
+
+@accounts.route("/recovery", methods=["GET", "POST"])
+def recovery():
+    if not current_app.config["MAIL_ENABLED"]:
+        abort(404)
+    uid = session.get("user_id")
+    signed_in = bool(uid)
+    username = session.get("username") or request.form.get("username", "").strip().casefold()
+    message = ""
+    if request.method == "POST":
+        with engine().connect() as db:
+            user = db.execute(select(users).where(users.c.username == username)).mappings().first()
+        info = profile(user.id) if user else {}
+        code = request.form.get("code", "").strip()
+        password = request.form.get("password", "")
+        if code:
+            if not signed_in and not 10 <= len(password) <= 128:
+                return render_template("recovery.html", message="Choose a 10–128 character password.")
+            message = "The code is invalid or expired."
+            if user:
+                table = profiles.c
+                action = update(profiles).where(table.uid == user.id, table.digest == digest(code),
+                    table.expires > time.time(), table.pending.is_not(None) if signed_in else table.pending.is_(None))
+                values = dict(digest=None, expires=None, pending=None)
+                if signed_in:
+                    values.update(email=table.pending)
+                else:
+                    values.update(generation=secrets.token_hex(16))
+                with engine().begin() as db:
+                    if db.execute(action.values(**values)).rowcount:
+                        if signed_in:
+                            message = "Recovery email verified."
+                        else:
+                            db.execute(update(users).where(users.c.id == user.id).values(
+                                password_hash=generate_password_hash(password)))
+                            session.clear()
+                            return redirect(url_for("login"))
+        else:
+            address = info.get("email")
+            if signed_in:
+                address = request.form.get("email", "").strip()
+                if (len(address) > 254 or not re.fullmatch(r"[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}", address)
+                        or not check_password_hash(user.password_hash, password)):
+                    return render_template("recovery.html", message="Check your current password and email.")
+            message = "If eligible, a code will arrive by email. It expires in 15 minutes."
+            if address and not info.get("disabled"):
+                token = secrets.token_urlsafe(24)
+                with engine().begin() as db:
+                    save(db, user.id, digest=digest(token), expires=time.time()+900,
+                         pending=address if signed_in else None)
+                try:
+                    deliver(address, username, token, "verify your email" if signed_in else "reset your password")
+                except (OSError, ValueError, KeyError):
+                    current_app.logger.warning("Account mail delivery failed")
+                    if signed_in:
+                        message = "Mail delivery failed. Please try later."
+    return render_template("recovery.html", message=message, username=username)
+
+
+@accounts.route("/admin", methods=["GET", "POST"])
+def admin():
+    if session["user_id"] != current_app.config["ADMIN_USER_ID"]:
+        abort(403)
+    with engine().begin() as db:
+        if request.method == "POST":
+            uid = request.form.get("uid")
+            if uid == session["user_id"] or not db.scalar(select(users.c.id).where(users.c.id == uid)):
+                abort(400)
+            save(db, uid, disabled=request.form.get("disabled") == "1",
+                 generation=secrets.token_hex(16), digest=None)
+            return redirect(url_for("accounts.admin"))
+        def count(table):
+            return select(func.count()).where(table.c.user_id == users.c.id).scalar_subquery()
+        rows = db.execute(select(users.c.id, users.c.username, profiles.c.disabled,
+                                 count(scans).label("scans"), count(documents).label("docs"))
+                          .outerjoin(profiles).order_by(users.c.username)).mappings().all()
+    return render_template("admin.html", rows=rows)
