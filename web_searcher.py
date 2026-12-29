@@ -4,6 +4,8 @@ import json
 import logging
 import re
 import socket
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
@@ -164,6 +166,44 @@ def search_wikipedia(query, max_results=3):
     return docs
 
 
+
+
+_search_slot = threading.Lock()
+_next_search = 0.0
+
+
+def search_mwmbl(query):
+    """One anonymous public-index lookup per scan, at most one each second."""
+    global _next_search
+    stop = set("a an and as at are be by for from has have in is it of on or that the to was were which with".split())
+    terms = query.strip('"').split()
+    keywords = [w for w in terms if w.casefold() not in stop]
+    # A short topic query improves recall. Compare the original text locally.
+    phrase = " ".join((keywords if len(keywords) >= 2 else terms)[:4])
+    url = "https://api.mwmbl.org/api/v2/search/?" + urlencode({"q":phrase})
+    request = Request(url, headers={"User-Agent":API_USER_AGENT, "Accept":"application/json"})
+    with _search_slot:
+        now = time.monotonic()
+        if now < _next_search:
+            raise RuntimeError("Public search rate limit")
+        _next_search = now + 1.01
+    with urlopen(request, timeout=8) as response:
+        if response.status != 200 or urlsplit(response.geturl()).hostname != "api.mwmbl.org":
+            raise ValueError("Unexpected search response")
+        data = response.read(MAX_RESPONSE_BYTES + 1)
+    if len(data) > MAX_RESPONSE_BYTES:
+        raise ValueError("Search response too large")
+    results = []
+    for row in json.loads(data).get("results", []):
+        link = row.get("url")
+        if not _safe_result_url(link) or row.get("engine") == "wikipedia":
+            continue
+        results.append({"href":link, "title":row.get("title"), "body":row.get("content") or ""})
+        if len(results) == 3:
+            break
+    return results
+
+
 def search_general(query, backend, max_results=3):
     from ddgs import DDGS
     return list(DDGS(timeout=5).text(query, max_results=max_results, backend=backend))
@@ -195,7 +235,7 @@ def search_crossref(query, max_results=2):
     return docs[:max_results]
 
 
-def page_document(provider, url, item):
+def page_document(provider, url, item, query_text):
     content = fetch_webpage_content(url)
     snippet = str(item.get("body") or item.get("snippet") or "").strip()
     coverage = "page_excerpt"
@@ -206,6 +246,13 @@ def page_document(provider, url, item):
         content = snippet + "\n\n" + content
         coverage = "page_excerpt_and_snippet"
     if content:
+        # Limit long pages to a short, relevant excerpt to keep CPU usage bounded.
+        if len(content) > 2300:
+            words = set(re.findall(r"\w{4,}", query_text.casefold()))
+            blocks = [content[i:i+2000] for i in range(0,len(content),1600)]
+            content = max(blocks, key=lambda b:len(words.intersection(re.findall(r"\w{4,}",b.casefold()))))
+            if snippet and snippet not in content:
+                content = snippet + "\n\n" + content
         return {"id":url, "name":str(item.get("title") or urlsplit(url).hostname)[:250],
                 "text":content[:MAX_PAGE_CHARS], "type":"web", "url":url,
                 "coverage":coverage, "provider":provider}
@@ -220,7 +267,10 @@ def search_online_sources(query_text, max_queries=4, max_pages=6):
     with ThreadPoolExecutor(max_workers=5) as pool:
         tasks = {}
         for i, query in enumerate(queries):
-            jobs = {"DuckDuckGo": (search_duckduckgo, query, 3)}
+            jobs = {}
+            if i == 0:
+                jobs["Mwmbl"] = (search_mwmbl, query)
+            jobs["DuckDuckGo"] = (search_duckduckgo, query, 3)
             if i == 0:
                 jobs.update({"Brave": (search_general, query, "brave"),
                              "Yahoo": (search_general, query, "yahoo"),
@@ -251,7 +301,7 @@ def search_online_sources(query_text, max_queries=4, max_pages=6):
                         if provider in {"Wikipedia","Crossref"}:
                             selected[url] = item
                         else:
-                            selected[url] = pool.submit(page_document, provider, url, item)
+                            selected[url] = pool.submit(page_document, provider, url, item, query_text)
         docs = []
         for result in selected.values():
             try:

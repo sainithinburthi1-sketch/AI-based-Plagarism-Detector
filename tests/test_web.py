@@ -88,9 +88,11 @@ def test_wikimedia_response_is_labeled_and_restricted(monkeypatch):
 
 
 real_wikipedia = web.search_wikipedia
+real_mwmbl = web.search_mwmbl
 
 @pytest.fixture(autouse=True)
 def offline(monkeypatch):
+    monkeypatch.setattr(web, "search_mwmbl", lambda *a, **k: [])
     monkeypatch.setattr(web, "search_general", lambda *a, **k: [])
     monkeypatch.setattr(web, "search_crossref", lambda *a, **k: [])
     monkeypatch.setattr(web, "search_wikipedia", lambda *a, **k: [])
@@ -106,3 +108,22 @@ def test_general_provider_recovers(monkeypatch):
     docs, info = web.search_online_sources("A sentence about rice.")
     assert len(docs) == 1 and info["providers"] == ["Brave"]
     assert info["provider_errors"]["DuckDuckGo"] == 1 and info["snippets"] == 1
+
+
+def test_free_web_index_is_used(monkeypatch):
+    import json
+    from unittest.mock import MagicMock
+    response = MagicMock()
+    response.status = 200
+    response.geturl.return_value = "https://api.mwmbl.org/api/v2/search/"
+    response.read.return_value = json.dumps({"results":[
+        {"url":"https://example.com/page", "title":"A source", "content":"A child rides a bicycle."},
+        {"url":"file:///unsafe", "title":"Not a page"}]}).encode()
+    monkeypatch.setattr(web, "_next_search", 0)
+    monkeypatch.setattr(web, "urlopen", lambda *a, **k: MagicMock(__enter__=lambda self:response))
+    monkeypatch.setattr(web, "search_mwmbl", real_mwmbl)
+    monkeypatch.setattr(web, "search_duckduckgo", lambda *a: [])
+    monkeypatch.setattr(web, "fetch_webpage_content", lambda _: "")
+    docs, info = web.search_online_sources("A child rides a bicycle.")
+    assert len(docs)==1 and info["providers"]==["Mwmbl"]
+    assert docs[0]["coverage"] == "search_snippet"

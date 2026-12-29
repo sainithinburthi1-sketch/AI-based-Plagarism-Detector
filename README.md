@@ -25,7 +25,7 @@ A Python/Flask application that compares TXT, PDF, DOCX, PNG and JPEG files agai
 - File upload and pasted text, drag-and-drop, adjustable match thresholds and a demo.
 - Account registration/login, private reference libraries, CSRF protection and authenticated scan/report access.
 - Verbatim, near-copy, possible paraphrase and no-detected-match results, with source comparison.
-- Optional online checks compare selected phrases with public web pages, search snippets, Crossref metadata and English Wikipedia. The scan lists providers that returned usable sources. Results are partial.
+- Optional online checks compare selected phrases with Mwmbl and other public web pages, search snippets, Crossref metadata and English Wikipedia. The scan lists providers that returned usable sources. Results are partial.
 - Local SQLite or PostgreSQL database, saved text-based scans (latest 50 per account), HTML/PDF reports.
 - Semantic-model status, search coverage, and clear fallback/partial-analysis messages.
 - Unit/API/DOM tests, GitHub Actions, Docker and a deployment blueprint.

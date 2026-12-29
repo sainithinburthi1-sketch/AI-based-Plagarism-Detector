@@ -27,3 +27,8 @@ def test_pdf():
 def test_reject_invalid(filename, data):
     with pytest.raises(ValueError):
         extract_text_from_file(BytesIO(data), filename)
+
+
+def test_invalid_ocr_language():
+    with pytest.raises(ValueError, match="OCR language"):
+        extract_text_from_file(BytesIO(b"x"), "scan.png", "unsupported")
