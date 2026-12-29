@@ -60,6 +60,7 @@ document.addEventListener("DOMContentLoaded", () => {
     $("btn-mode-file").classList.toggle("active", next === "file");
     $("btn-mode-text").classList.toggle("active", next === "text");
     show($("dropzone-area"), next === "file");
+    show($("ocr-settings"), next === "file");
     show($("text-area-container"), next === "text");
     if (next === "text") $("text-input").focus();
   }
@@ -118,7 +119,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (scanning) return;
     try {
       const data = new FormData();
-      if (mode === "file") { checkFile(selectedFiles[0]); }
+      if (mode === "file") { checkFile(selectedFiles[0]); data.append("ocr_language", $("ocr-language").value); }
       else {
         const text = $("text-input").value.trim();
         if (!text) throw new Error("Paste text to analyze.");
@@ -126,7 +127,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       const local = $("chk-local").checked, web = $("chk-web").checked;
       if (!local && !web) throw new Error("Select at least one source.");
-      if (web && !confirm("Online search sends selected phrases from your text to DuckDuckGo, Brave, Yahoo, Wikipedia and Crossref. Continue?")) return;
+      if (web && !confirm("Online search sends selected phrases from your text to Mwmbl, DuckDuckGo, Brave, Yahoo, Wikipedia and Crossref. Continue?")) return;
       data.append("check_local", String(local)); data.append("check_web", String(web));
       data.append("exact_threshold", $("range-exact").value);
       data.append("paraphrase_threshold", $("range-paraphrase").value);

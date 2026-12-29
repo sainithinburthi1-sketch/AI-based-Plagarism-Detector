@@ -51,7 +51,7 @@ def parse_txt(data):
         return data.decode("cp1252")
 
 
-def parse_pdf(data):
+def parse_pdf(data, language=None):
     from pypdf import PdfReader
     if not data.startswith(b"%PDF-"):
         raise ValueError("The file is not a valid PDF.")
@@ -70,7 +70,7 @@ def parse_pdf(data):
     missing = [i for i, part in enumerate(parts) if not part.strip()]
     if missing:
         from ocr import pdf_text
-        for i, content in zip(missing, pdf_text(data, missing), strict=True):
+        for i, content in zip(missing, pdf_text(data, missing, language), strict=True):
             parts[i] = content
     text = "\n".join(parts)
     if not text.strip():
@@ -94,7 +94,9 @@ def parse_docx(data):
     return "\n".join(parts)
 
 
-def extract_text_from_file(file_obj, filename=None):
+def extract_text_from_file(file_obj, filename=None, language=None):
+    if language not in (None, "eng", "hin", "tel", "eng+hin+tel"):
+        raise ValueError("Select an available OCR language.")
     name = filename or getattr(file_obj, "filename", None) or str(file_obj)
     ext = Path(name).suffix.lower()
     if ext not in ALLOWED_EXTENSIONS:
@@ -103,8 +105,10 @@ def extract_text_from_file(file_obj, filename=None):
     try:
         if ext in {".png", ".jpg", ".jpeg"}:
             from ocr import image_text
-            return validate_text(image_text(data))
-        text = {".txt": parse_txt, ".pdf": parse_pdf, ".docx": parse_docx}[ext](data)
+            return validate_text(image_text(data, language))
+        if ext == ".pdf":
+            return validate_text(parse_pdf(data, language))
+        text = {".txt": parse_txt, ".docx": parse_docx}[ext](data)
         return validate_text(text)
     except ValueError:
         raise

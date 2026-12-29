@@ -6,7 +6,7 @@ Start with the [standard setup](../README.md). The default app uses SQLite or th
 
 Select up to five files in the checker. Each file uses its own request and creates a separate history entry. Results can be revisited using the filename buttons. One unreadable file does not discard other results. Uploaded files are checked against the selected sources. To compare assignments with each other, add the source documents to the reference library first.
 
-Install the Tesseract executable and put it on PATH for local OCR. Both Docker images include English, Hindi and Telugu packs. Set `OCR_LANG=eng+hin+tel` for combined recognition. Images are limited to 12 megapixels. Each PDF can have up to eight pages without selectable text, including blank pages. OCR runs locally with ten seconds allowed per page. Mixed pages with a selectable header and a scanned body may need manual extraction. Review OCR output for errors.
+Install the Tesseract executable and put it on PATH for local OCR. Both Docker images include English, Hindi and Telugu packs. Set `OCR_LANG=eng+hin+tel` for combined recognition. The checker defaults to English and supports Hindi, Telugu and mixed mode via ocr_language. The repository uploader uses the server default. Images are limited to 12 megapixels. Each PDF can have up to eight pages without selectable text, including blank pages. OCR runs locally with ten seconds allowed per page. Mixed pages with a selectable header and a scanned body may need manual extraction. Review OCR output for errors.
 
 Citation hints flag bracketed numeric references and parenthesized years. The text remains in the score because these patterns cannot verify attribution. Inspect the matched sentence and the original source before drawing conclusions.
 

@@ -278,7 +278,7 @@ def create_app(config=None):
             uploaded = request.files.get("file")
             if uploaded and uploaded.filename:
                 filename = secure_filename(uploaded.filename) or "document"
-                query = extract_text_from_file(uploaded, uploaded.filename)
+                query = extract_text_from_file(uploaded, uploaded.filename, data.get("ocr_language"))
             else:
                 raw_name = data.get("filename", "Pasted Text")
                 if not isinstance(raw_name, str):
@@ -306,7 +306,7 @@ def create_app(config=None):
         if not file or not file.filename:
             return jsonify(error="Select a document."), 400
         try:
-            text = extract_text_from_file(file, file.filename)
+            text = extract_text_from_file(file, file.filename, request.form.get("ocr_language"))
             file.seek(0, 2)
             size = file.tell()
             file.seek(0)
