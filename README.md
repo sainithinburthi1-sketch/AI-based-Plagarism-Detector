@@ -25,7 +25,7 @@ A Python/Flask application that compares TXT, PDF, DOCX, PNG and JPEG files agai
 - File upload and pasted text, drag-and-drop, adjustable match thresholds and a demo.
 - Account registration/login, private reference libraries, CSRF protection and authenticated scan/report access.
 - Verbatim, near-copy, possible paraphrase and no-detected-match results, with source comparison.
-- Live optional web search using selected phrases; public HTTPS page excerpts or search snippets labelled individually. If general DuckDuckGo search returns no usable sources, the official English Wikipedia API supplies limited excerpts/snippets; the result identifies the actual source provider.
+- Optional online checks compare selected phrases with public web pages, search snippets, Crossref metadata and English Wikipedia. The scan lists providers that returned usable sources. Results are partial.
 - Local SQLite or PostgreSQL database, saved text-based scans (latest 50 per account), HTML/PDF reports.
 - Semantic-model status, search coverage, and clear fallback/partial-analysis messages.
 - Unit/API/DOM tests, GitHub Actions, Docker and a deployment blueprint.
@@ -192,9 +192,8 @@ MIT — see [LICENSE](LICENSE). Author: Sainithinburthi.
 
 Use the default `render.yaml` (or equivalent `render-free.yaml`) as the Render Blueprint path for an explicitly free
 web service and PostgreSQL database. The free image (`Dockerfile.free`)
-runs a pinned, verified 23 MB quantized ONNX version of the same MiniLM
-encoder without PyTorch, with batches of up to 500 reference sentences.
-Quantized results may differ slightly from the full precision benchmark.
+uses quantized multilingual MiniLM with a disk-backed vocabulary, FAISS, PostgreSQL vector storage and a local Redis queue consumed by a Celery thread. Each reference batch contains up to 500 chunks. Jobs in progress can be lost when the free service restarts.
+The English benchmark above was measured under different model settings. Test multilingual results separately.
 The original Dockerfile and render-production.yaml remain available for production
 deployments. Render's free web services sleep after inactivity, have shared
 monthly usage limits, and its free databases expire after 30 days; this

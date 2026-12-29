@@ -1,14 +1,18 @@
+FROM python:3.12-slim AS encoder
+RUN pip install --no-cache-dir onnx==1.24.0 sentencepiece==0.2.3
+COPY scripts/prepare_multilingual.py /tmp/
+RUN python /tmp/prepare_multilingual.py /opt/multi && rm /opt/multi/model_quint8_avx2.onnx /opt/multi/tokenizer.json
+
 FROM python:3.12-slim
-RUN apt-get update && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-hin tesseract-ocr-tel && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends redis-server tesseract-ocr tesseract-ocr-hin tesseract-ocr-tel && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PORT=8000 DATA_DIR=/app/data SEMANTIC_BACKEND=onnx SEMANTIC_ONNX_DIR=/opt/minilm OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false MALLOC_ARENA_MAX=2
-COPY requirements-core.txt requirements-lite.txt ./
-RUN pip install --no-cache-dir -r requirements-lite.txt
-COPY scripts/fetch_onnx_model.py /tmp/fetch_onnx_model.py
-RUN python /tmp/fetch_onnx_model.py /opt/minilm
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PORT=8000 DATA_DIR=/app/data SEMANTIC_BACKEND=multilingual_onnx SEMANTIC_ONNX_DIR=/opt/multi OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false MALLOC_ARENA_MAX=2 VECTOR_SEARCH=faiss PGVECTOR_CACHE=auto
+COPY requirements-core.txt requirements-lite.txt requirements-free.txt ./
+RUN pip install --no-cache-dir -r requirements-free.txt
+COPY --from=encoder /opt/multi /opt/multi
 RUN useradd --create-home --uid 10001 appuser && mkdir -p /app/data && chown -R appuser:appuser /app
 COPY --chown=appuser:appuser . .
 USER appuser
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=3)"
-CMD ["gunicorn","--bind","0.0.0.0:8000","--workers","1","--threads","2","--timeout","180","app:app"]
+CMD ["sh","scripts/start_free.sh"]

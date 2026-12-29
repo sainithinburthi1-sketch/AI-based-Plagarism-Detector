@@ -126,7 +126,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       const local = $("chk-local").checked, web = $("chk-web").checked;
       if (!local && !web) throw new Error("Select at least one source.");
-      if (web && !confirm("Online search sends selected phrases from your text to an external search service. Continue?")) return;
+      if (web && !confirm("Online search sends selected phrases from your text to DuckDuckGo, Brave, Yahoo, Wikipedia and Crossref. Continue?")) return;
       data.append("check_local", String(local)); data.append("check_web", String(web));
       data.append("exact_threshold", $("range-exact").value);
       data.append("paraphrase_threshold", $("range-paraphrase").value);
@@ -148,7 +148,7 @@ document.addEventListener("DOMContentLoaded", () => {
           const ticket = output.ticket;
           if (ticket) {
             do {
-              await new Promise(resolve => setTimeout(resolve, 2000));
+              await new Promise(resolve => setTimeout(resolve, 2200));
               output = await api("/api/jobs/" + encodeURIComponent(ticket));
             } while (output.pending);
           }

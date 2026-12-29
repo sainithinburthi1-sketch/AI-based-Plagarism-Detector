@@ -46,8 +46,8 @@
             </nav>
 
             <div class="nav-actions">
-                {% if config.ADMIN_USER_ID == session.user_id %}<a href="/admin">Admin</a>{% endif %}
-                {% if config.MAIL_ENABLED %}<a href="/recovery">Recovery email</a>{% endif %}
+                {% if is_admin() %}<a href="/admin">Admin</a>{% endif %}
+                <a href="/recovery">Account recovery</a>
                 <span class="badge-tag">{{ username }}</span>
                 <form method="post" action="{{ url_for('logout') }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn btn-secondary btn-sm" type="submit">Sign out</button></form>
                 <button id="theme-toggle" class="icon-btn" title="Toggle Light/Dark Theme">
@@ -138,7 +138,7 @@
                             <span class="toggle-slider"></span>
                             <div class="toggle-text">
                                 <strong><i class="fa-solid fa-globe"></i> Web & Online Search</strong>
-                                <small>Optional: sends selected phrases to an external search service. If general search is unavailable, English Wikipedia is checked instead. Coverage is limited.</small>
+                                <small>Selected phrases go to DuckDuckGo, Brave, Yahoo, Wikipedia and Crossref. Coverage is limited.</small>
                             </div>
                         </label>
                     </div>

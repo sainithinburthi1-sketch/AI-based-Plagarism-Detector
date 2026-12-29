@@ -32,7 +32,10 @@ def get_sentence_transformer_model():
     with _MODEL_LOCK:
         if _ST_MODEL is None and not _ST_MODEL_FAILED:
             try:
-                if os.getenv("SEMANTIC_BACKEND", "torch") == "onnx":
+                if os.getenv("SEMANTIC_BACKEND") == "multilingual_onnx":
+                    from multilingual import MultilingualEncoder
+                    _ST_MODEL = MultilingualEncoder(os.environ["SEMANTIC_ONNX_DIR"])
+                elif os.getenv("SEMANTIC_BACKEND", "torch") == "onnx":
                     from lightweight_model import OnnxMiniLM
                     _ST_MODEL = OnnxMiniLM(os.environ["SEMANTIC_ONNX_DIR"])
                 else:
@@ -137,7 +140,7 @@ def compare_documents(query_text, reference_docs, exact_threshold=0.88, paraphra
                 "sources_summary": []}
 
     model = get_sentence_transformer_model() if use_semantic else None
-    identity = (MODEL_NAME, MODEL_REVISION, os.getenv("SEMANTIC_BACKEND", "torch"),
+    identity = (MODEL_NAME, MODEL_REVISION, "e8f8c211" if os.getenv("SEMANTIC_BACKEND") == "multilingual_onnx" else "", os.getenv("SEMANTIC_BACKEND", "torch"),
                 os.getenv("EMBEDDING_VERSION", "1"))
     lexical, semantic = winners(queries, refs, spans, max(1, MAX_REFERENCE_SENTENCES),
                                 model, identity, cache, _MODEL_LOCK)
@@ -146,6 +149,9 @@ def compare_documents(query_text, reference_docs, exact_threshold=0.88, paraphra
     base["model"] = ("MiniLM ONNX" if os.getenv("SEMANTIC_BACKEND") == "onnx"
                      else os.path.basename(MODEL_NAME)) if semantic is not None else None
     base["thresholds"]["active_similarity"] = round(active_threshold * 100, 2)
+    if semantic is not None and os.getenv("SEMANTIC_BACKEND") == "multilingual_onnx":
+        base["model"] = "Multilingual MiniLM L12 (ONNX)"
+    base["vector_search"] = os.getenv("VECTOR_SEARCH", "numpy") if semantic is not None else None
     results, sources = [], {}
     counts = {"exact": 0, "paraphrased": 0, "unique": 0}
     words_total = sum(max(1, len(s.split())) for s in queries)

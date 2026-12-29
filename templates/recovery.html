@@ -2,13 +2,28 @@
 <title>Account recovery · VeriTextAI</title><link rel="stylesheet" href="/static/css/styles.css">
 <body class="auth-page"><main class="auth-card card-glass">
 {% set signed = session.user_id %}
-<h1>{{ 'Verify your recovery email' if signed else 'Reset your password' }}</h1>
+<h1>{{ 'Account recovery' if signed else 'Reset your password' }}</h1>
 <p role="status">{{ message }}</p>
-{% for confirm in [false,true] %}
+{% if not config.MAIL_ENABLED %}
+{% if backup %}
+<p>Store this code privately. It works once for 90 days. It cannot be displayed again.</p>
+<code id="backup-code" style="overflow-wrap:anywhere">{{ backup }}</code>
+{% elif signed %}
+<p>Generate a one-time code now so you can reset your password later. A new code replaces the old one.</p>
+<form method="post">
+<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+<label>Current password <input type="password" name="password" required maxlength="128" autocomplete="current-password"></label>
+<button class="btn btn-primary">Generate recovery code</button>
+</form>
+{% else %}
+<p>Enter the one-time code you saved while signed in. Email delivery is unavailable.</p>
+{% endif %}
+{% endif %}
+{% for confirm in ([false,true] if config.MAIL_ENABLED else ([] if signed else [true])) %}
 <form method="post">
 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
 {% if not signed %}<label>Username <input name="username" required value="{{ username }}"></label>{% endif %}
-{% if confirm %}<label>Email code <input name="code" required autocomplete="one-time-code"></label>
+{% if confirm %}<label>Recovery code <input name="code" required autocomplete="one-time-code"></label>
 {% if not signed %}<label>New password <input type="password" name="password" required minlength="10" maxlength="128"></label>{% endif %}
 {% elif signed %}<label>Email <input type="email" name="email" required></label>
 <label>Current password <input type="password" name="password" required></label>{% endif %}
