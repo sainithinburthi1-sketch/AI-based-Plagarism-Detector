@@ -4,11 +4,23 @@
 
 Create a free demo account to try document scanning, semantic similarity detection and PDF/HTML reports. The free hosting may take a minute to wake up after inactivity; avoid uploading confidential documents to the public demo.
 
-A Python/Flask application that compares TXT, PDF and DOCX documents against a private reference library and optional online sources. It combines normalized exact text matching, word n-gram TF-IDF and pretrained Sentence-Transformers embeddings, with an explainable sentence-level dashboard.
+A Python/Flask application that compares TXT, PDF, DOCX, PNG and JPEG files against a private reference library and optional online sources. It combines normalized exact text matching, word n-gram TF-IDF and pretrained Sentence-Transformers embeddings, with an explainable sentence-level dashboard.
 
 **Important:** this is a similarity screening tool, not proof of plagiarism, authorship, or originality. Results depend on the available sources and chosen thresholds. A missing result is **not assessed**, not 100% original.
 
+[17-second walkthrough](docs/walkthrough.mp4) · [Sample PDF](docs/sample-report.pdf) · [API examples](docs/api.md) · [Optional features and setup](docs/operations.md)
+
+![Scan results in the local dashboard](docs/results.jpg)
+
+| Pasted text | Sentence comparison |
+|---|---|
+| ![Sample input](docs/sample.jpg) | ![Review a matched source](docs/comparison.jpg) |
+
 ## Features
+
+- Batch scanning of up to five files, local OCR for scanned PDF pages and PNG/JPEG images, and citation hints in reports.
+- Full reference coverage in batches, persistent embedding cache and optional FAISS search or pgvector storage.
+- Optional background scans, verified email recovery and administrator usage controls. See [configuration](docs/operations.md).
 
 - File upload and pasted text, drag-and-drop, adjustable match thresholds and a demo.
 - Account registration/login, private reference libraries, CSRF protection and authenticated scan/report access.
@@ -41,7 +53,7 @@ For a lightweight/offline setup, install `requirements-core.txt` instead and set
 ```mermaid
 flowchart TD
     A[Browser / account session] --> B[Flask REST API / CSRF protection]
-    B --> C[TXT / PDF / DOCX parser]
+    B --> C[Document parser and local OCR]
     B --> D[(Private SQLite or PostgreSQL library)]
     B --> E[Optional bounded HTTPS search]
     C --> F[Sentence and chunk segmentation]
@@ -76,9 +88,15 @@ flowchart TD
 5. **Detected text share** is the percentage of input words in flagged chunks. It is not the fraction of words actually copied, and the category percentages are counts of chunks rather than counts of words.
 6. If no sources are available, the score is null and the dashboard reports insufficient evidence. Web searches use a limited sample of phrases and excerpts, so results are marked partial.
 
-The original AI model is **pretrained**, not trained from scratch. The engine pins the default model revision, uses CPU inference and falls back to lexical matching when the model is unavailable. It currently focuses on English; OCR, cross-language matching and citation-aware review are future work. Long inputs and the reference library are intentionally bounded for predictable performance.
+The original AI model is **pretrained**, not trained from scratch. The engine pins the default model revision, uses CPU inference and falls back to lexical matching when the model is unavailable. English is the default. Multilingual embeddings are configurable with the PyTorch backend. Citation markers are hints for human review and do not lower the score. Long inputs and the reference library are intentionally bounded for predictable performance.
 
 ## Evaluation and tests
+
+![Document checks by method](docs/checks.svg)
+
+The hybrid detector passed all eight **synthetic regression cases** in each tested configuration. These checks exercise full-document behavior and include a match beyond reference 500. They do not estimate real-world accuracy. [Cases, timings and limitations](evaluation/README.md#document-regression-checks)
+
+The weekly and manually triggered encoder workflow tests both real model backends and pgvector. The primary CI workflow keeps the lexical fallback covered.
 
 **Measured benchmark:** On 1,725 held-out MRPC sentence pairs, the calibrated hybrid detector achieved 77.31% precision, 79.60% recall and 78.44% F1 (70.90% accuracy). The threshold was selected using the separate validation split. The original 68% hybrid threshold had higher positive F1 but more false positives. The lexical-only fallback is substantially weaker.
 
@@ -151,14 +169,20 @@ JSON scan example: `{"text":"Example document to compare.","check_local":true,"c
 
 ## Limits and responsible use
 
-- Request limit 16 MB; extracted text limit 50,000 characters; PDF limit 100 pages; maximum 250 query chunks and 3,000 reference chunks per scan.
-- Legacy binary DOC and image-only PDFs are not supported (convert/perform OCR first).
+- Request limit 16 MB; extracted text limit 50,000 characters; PDF limit 100 pages; maximum 250 query chunks. MAX_REFERENCE_SENTENCES controls batch size (default 3,000). Every batch is processed.
+- Convert legacy binary DOC to DOCX. OCR supports up to eight pages without selectable text per PDF.
 - References store extracted text and metadata, not original file blobs. Saved scans contain submitted text and source excerpts; clearing history deletes saved scan records. Use encrypted storage/backups for sensitive material.
 - Web fetches validate every public HTTPS destination and redirect, pin the resolved IP for TLS requests, set timeouts and cap response size. External search and websites can block or omit results, so coverage remains incomplete.
 - Search is opt-in and may disclose short document phrases externally. Never enable it for confidential material without permission.
 - This app is not a substitute for human review; quoted, cited, commonly used or independently written material can match.
-- Single-instance application limits are in process. For high-traffic use, add distributed rate limiting, hardened file-processing workers, retention controls, database backups, OCR, a vector index, and a formal security review.
+- Single-instance application limits are in process. For high-traffic use, add distributed rate limiting, hardened file-processing workers, retention controls, database backups and a formal security review.
 - PDF uses basic built-in fonts; use the HTML report for text with scripts unsupported by these fonts.
+
+## Future work
+
+- Validate citation matching and multilingual detection on independently labelled academic documents.
+- Measure retrieval coverage and cold versus cached latency at larger library sizes.
+- Add mixed-layout OCR and embedded Indic fonts to PDF reports.
 
 ## License
 
@@ -169,7 +193,7 @@ MIT — see [LICENSE](LICENSE). Author: Sainithinburthi.
 Use the default `render.yaml` (or equivalent `render-free.yaml`) as the Render Blueprint path for an explicitly free
 web service and PostgreSQL database. The free image (`Dockerfile.free`)
 runs a pinned, verified 23 MB quantized ONNX version of the same MiniLM
-encoder without PyTorch, and caps the reference scan at 500 sentences.
+encoder without PyTorch, with batches of up to 500 reference sentences.
 Quantized results may differ slightly from the full precision benchmark.
 The original Dockerfile and render-production.yaml remain available for production
 deployments. Render's free web services sleep after inactivity, have shared
