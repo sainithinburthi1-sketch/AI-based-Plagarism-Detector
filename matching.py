@@ -2,6 +2,7 @@
 import hashlib
 import logging
 import os
+import re
 
 import numpy as np
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -20,7 +21,7 @@ def vectors(model, texts, identity, cache=None, doc=None):
     values = np.asarray(model.encode(texts, batch_size=32, convert_to_numpy=True,
                                      normalize_embeddings=True), dtype="<f4")
     if cache:
-        cache.write(doc["id"], key, values.tobytes())
+        cache.write(doc["id"], key, values)
     return values
 
 
@@ -35,9 +36,13 @@ def nearest(q, r):
     return matrix.argmax(1), np.clip(matrix.max(1), 0, 1)
 
 
+# Keep Indic vowel signs and combining marks attached to their words.
+WORDS = re.compile(r"[\w\u0900-\u0963\u0966-\u097f\u0c00-\u0c7f]+")
+
+
 def winners(queries, refs, spans, batch, model, identity, cache, lock):
     # Fit once so that moving documents between batches cannot change IDF.
-    tf = TfidfVectorizer(ngram_range=(1, 3), token_pattern=r"(?u)\b\w+\b", dtype=np.float32)
+    tf = TfidfVectorizer(ngram_range=(1, 3), tokenizer=WORDS.findall, token_pattern=None, dtype=np.float32)
     try:
         tf.fit(queries + refs)
         query_matrix = tf.transform(queries)

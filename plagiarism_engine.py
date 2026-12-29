@@ -14,7 +14,9 @@ from sklearn.metrics.pairwise import cosine_similarity
 
 LOG = logging.getLogger(__name__)
 MODEL_NAME = os.getenv("SEMANTIC_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
-MODEL_REVISION = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
+MODEL_REVISION = ("1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
+                  if MODEL_NAME == "sentence-transformers/all-MiniLM-L6-v2"
+                  else os.getenv("SEMANTIC_REVISION"))
 MAX_QUERY_SENTENCES = 250
 MAX_REFERENCE_SENTENCES = int(os.getenv("MAX_REFERENCE_SENTENCES", "3000"))
 MAX_SENTENCE_CHARS = 700
@@ -37,7 +39,7 @@ def get_sentence_transformer_model():
                     import torch
                     from sentence_transformers import SentenceTransformer
                     torch.set_num_threads(min(4, os.cpu_count() or 1))
-                    kwargs = {"revision": MODEL_REVISION} if MODEL_NAME == "sentence-transformers/all-MiniLM-L6-v2" else {}
+                    kwargs = {"revision": MODEL_REVISION} if MODEL_REVISION else {}
                     _ST_MODEL = SentenceTransformer(MODEL_NAME, device="cpu", **kwargs)
             except Exception:
                 LOG.warning("Semantic model unavailable; using lexical fallback.")
@@ -141,6 +143,8 @@ def compare_documents(query_text, reference_docs, exact_threshold=0.88, paraphra
                                 model, identity, cache, _MODEL_LOCK)
     engine = "hybrid" if semantic is not None else "tfidf"
     active_threshold = paraphrase_threshold if semantic is not None else fallback_threshold
+    base["model"] = ("MiniLM ONNX" if os.getenv("SEMANTIC_BACKEND") == "onnx"
+                     else os.path.basename(MODEL_NAME)) if semantic is not None else None
     base["thresholds"]["active_similarity"] = round(active_threshold * 100, 2)
     results, sources = [], {}
     counts = {"exact": 0, "paraphrased": 0, "unique": 0}

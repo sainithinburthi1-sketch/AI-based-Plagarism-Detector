@@ -187,6 +187,7 @@ document.addEventListener("DOMContentLoaded", () => {
     });
     const engine = data.engine === "hybrid" ? "Semantic + lexical model" : data.engine === "tfidf" ? "TF-IDF lexical fallback (paraphrase detection limited)" : "No comparison";
     let message = data.analysis_status === "insufficient_sources" ? "No usable reference sources. Originality cannot be assessed." : engine + " · " + data.reference_sentences + " reference chunks compared.";
+    if (data.model) message += " Encoder: " + data.model + ".";
     if (data.documents_compared != null) message += " Documents compared: " + data.documents_compared + " of " + data.reference_count + ".";
     const hints = data.sentence_results.filter(item => item.citation_hint).length;
     if (hints) message += " " + hints + " possible citation(s) marked [cite]. Verify attribution manually. Scores include these chunks.";

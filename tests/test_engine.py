@@ -111,3 +111,10 @@ def test_cache_reuses_reference_only(app, monkeypatch):
         assert result["engine"] == "hybrid"
     assert len(calls) == 4
     assert calls[-1] == ["Query."]
+
+
+@pytest.mark.parametrize("text", ["వర్షం పంటలకు ఉపయోగపడుతుంది।", "आज तेज बारिश हुई।"])
+def test_indic_document(text):
+    r = engine.compare_documents(text, [ref(text)], use_semantic=False)
+    assert r["overall_score"] == 100
+    assert r["sentence_results"][0]["match_kind"] == "verbatim"
