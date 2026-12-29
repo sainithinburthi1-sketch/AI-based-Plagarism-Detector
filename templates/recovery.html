@@ -23,7 +23,7 @@
 <form method="post">
 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
 {% if not signed %}<label>Username <input name="username" required value="{{ username }}"></label>{% endif %}
-{% if confirm %}<label>Recovery code <input name="code" required autocomplete="one-time-code"></label>
+{% if confirm %}<label>Six-digit recovery code <input name="code" type="text" inputmode="numeric" pattern="[0-9]{6}" minlength="6" maxlength="6" required autocomplete="one-time-code"></label>
 {% if not signed %}<label>New password <input type="password" name="password" required minlength="10" maxlength="128"></label>{% endif %}
 {% elif signed %}<label>Email <input type="email" name="email" required></label>
 <label>Current password <input type="password" name="password" required></label>{% endif %}

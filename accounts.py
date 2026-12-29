@@ -1,5 +1,6 @@
 """Opt-in verified recovery addresses and an ID-restricted usage dashboard."""
-import hashlib
+import base64
+import hmac
 import os
 import json
 import urllib3
@@ -43,7 +44,7 @@ def deliver(address, username, code, action):
     if os.getenv("RESEND_API_KEY") and os.getenv("RESEND_FROM"):
         body = {"from":os.environ["RESEND_FROM"], "to":[address],
                 "subject":"VeriTextAI account confirmation",
-                "text":f"Use this code to {action} for {username} within 15 minutes.\n\n{code}\n\n"
+                "text":f"Use this six-digit code to {action} for {username} within 15 minutes.\n\n{code}\n\n"
                        "If you did not request this, ignore this email."}
         with urllib3.HTTPSConnectionPool("api.resend.com", cert_reqs="CERT_REQUIRED") as client:
             response = client.request("POST", "/emails", body=json.dumps(body).encode(),
@@ -56,7 +57,7 @@ def deliver(address, username, code, action):
     msg = EmailMessage()
     msg["From"], msg["To"] = os.environ["SMTP_FROM"], address
     msg["Subject"] = "VeriTextAI account confirmation"
-    msg.set_content(f"Use this code to {action} for {username} within 15 minutes.\n\n{code}\n\n"
+    msg.set_content(f"Use this six-digit code to {action} for {username} within 15 minutes.\n\n{code}\n\n"
                     "If you did not request this, ignore this email.")
     with smtplib.SMTP_SSL(os.environ["SMTP_HOST"], int(os.getenv("SMTP_PORT", "465")),
                           context=ssl.create_default_context(), timeout=8) as smtp:
@@ -65,8 +66,50 @@ def deliver(address, username, code, action):
         smtp.send_message(msg)
 
 
-def digest(code):
-    return hashlib.sha256(code.encode()).hexdigest()
+MAX_ATTEMPTS = 5
+
+
+def code_mac(uid, nonce, code):
+    key = current_app.secret_key
+    if isinstance(key, str):
+        key = key.encode()
+    payload = f"recovery:{uid}:{nonce}:{code}".encode()
+    return base64.urlsafe_b64encode(hmac.digest(key, payload, "sha256")).decode("ascii")
+
+
+def issue_code(uid, lifetime, pending=None):
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    nonce = secrets.token_hex(8)
+    # Attempts, nonce and keyed digest fit the existing 64-character field.
+    record = f"{MAX_ATTEMPTS}:{nonce}:{code_mac(uid, nonce, code)}"
+    with engine().begin() as db:
+        save(db, uid, digest=record, expires=time.time()+lifetime, pending=pending)
+    return code
+
+
+def consume_code(db, uid, code, signed_in):
+    table = profiles.c
+    purpose = table.pending.is_not(None) if signed_in else table.pending.is_(None)
+    record = db.execute(select(table.digest).where(
+        table.uid == uid, purpose, table.expires > time.time()
+    ).with_for_update()).scalar_one_or_none()
+    if not record or not re.fullmatch(r"[1-5]:[0-9a-f]{16}:[A-Za-z0-9_-]{43}=", record):
+        return False
+    attempts, nonce, expected = record.split(":")
+    matches = hmac.compare_digest(expected, code_mac(uid, nonce, code))
+    remaining = int(attempts) - 1
+    values = dict(digest=None, expires=None, pending=None)
+    if matches:
+        if signed_in:
+            values.update(email=table.pending)
+        else:
+            values.update(generation=secrets.token_hex(16))
+    elif remaining:
+        values = dict(digest=f"{remaining}:{nonce}:{expected}")
+    action = update(profiles).where(table.uid == uid, table.digest == record,
+                                    purpose, table.expires > time.time())
+    changed = db.execute(action.values(**values)).rowcount
+    return matches and changed == 1
 
 
 @accounts.route("/recovery", methods=["GET", "POST"])
@@ -79,14 +122,15 @@ def recovery():
         with engine().connect() as db:
             user = db.execute(select(users).where(users.c.username == username)).mappings().first()
         info = profile(user.id) if user else {}
-        code = request.form.get("code", "").strip()
+        code = request.form.get("code")
+        if code is not None and not re.fullmatch(r"[0-9]{6}", code):
+            return render_template("recovery.html", username=username,
+                                   message="Enter exactly six digits."), 400
         password = request.form.get("password", "")
-        if not current_app.config["MAIL_ENABLED"] and signed_in:
+        if not current_app.config["MAIL_ENABLED"] and signed_in and code is None:
             if len(password) > 128 or not check_password_hash(user.password_hash, password):
                 return render_template("recovery.html", message="Check your current password."), 400
-            token = secrets.token_urlsafe(32)
-            with engine().begin() as db:
-                save(db, user.id, digest=digest(token), expires=time.time()+90*86400, pending=None)
+            token = issue_code(user.id, 90 * 86400)
             return render_template("recovery.html", backup=token)
         if not current_app.config["MAIL_ENABLED"] and not code:
             return render_template("recovery.html", message="Enter your saved recovery code."), 400
@@ -95,16 +139,8 @@ def recovery():
                 return render_template("recovery.html", message="Choose a 10–128 character password.")
             message = "The code is invalid or expired."
             if user:
-                table = profiles.c
-                action = update(profiles).where(table.uid == user.id, table.digest == digest(code),
-                    table.expires > time.time(), table.pending.is_not(None) if signed_in else table.pending.is_(None))
-                values = dict(digest=None, expires=None, pending=None)
-                if signed_in:
-                    values.update(email=table.pending)
-                else:
-                    values.update(generation=secrets.token_hex(16))
                 with engine().begin() as db:
-                    if db.execute(action.values(**values)).rowcount:
+                    if consume_code(db, user.id, code, signed_in):
                         if signed_in:
                             message = "Recovery email verified."
                         else:
@@ -119,12 +155,9 @@ def recovery():
                 if (len(address) > 254 or not re.fullmatch(r"[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}", address)
                         or not check_password_hash(user.password_hash, password)):
                     return render_template("recovery.html", message="Check your current password and email.")
-            message = "If eligible, a code will arrive by email. It expires in 15 minutes."
+            message = "If eligible, a six-digit code will arrive by email. It expires in 15 minutes."
             if address and not info.get("disabled"):
-                token = secrets.token_urlsafe(24)
-                with engine().begin() as db:
-                    save(db, user.id, digest=digest(token), expires=time.time()+900,
-                         pending=address if signed_in else None)
+                token = issue_code(user.id, 900, pending=address if signed_in else None)
                 try:
                     deliver(address, username, token, "verify your email" if signed_in else "reset your password")
                 except (OSError, ValueError, KeyError, urllib3.exceptions.HTTPError):
