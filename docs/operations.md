@@ -30,6 +30,8 @@ Redis receives extracted text. Use private transport, appropriate access control
 
 For HTTPS delivery set RESEND_API_KEY and RESEND_FROM privately in Render. Use a verified sender and a sending-only key. Never commit either value. Without delivery credentials the recovery page allows signed-in users to issue a 90-day single-use code after confirming their password. Generating a code replaces any previous code. Save it before signing out. Users who never saved a code or verified their inbox cannot recover a lost password.
 
+Verification, reset and saved recovery codes use exactly six digits, including leading zeros. Five incorrect six-digit guesses invalidate the code. Rotating SECRET_KEY invalidates outstanding codes. Request a fresh code after upgrading from the previous format.
+
 If ADMIN_USER_ID is unset, ADMIN_VERIFIED_EMAIL grants dashboard access only after verification of that exact address. A display name, unverified address or saved recovery code cannot grant the role.
 
 

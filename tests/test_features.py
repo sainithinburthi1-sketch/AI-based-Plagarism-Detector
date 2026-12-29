@@ -1,4 +1,5 @@
 from io import BytesIO
+import re
 import shutil
 
 import pytest
@@ -23,12 +24,14 @@ def test_verified_reset_and_session_revocation(app, monkeypatch):
     signin(c)
     c.post("/recovery", data=dict(csrf_token=csrf(c), email="user@example.org", password="test-password-123"))
     code = messages[-1][2]
+    assert re.fullmatch(r"[0-9]{6}", code)
     assert b"verified" in c.post("/recovery", data=dict(csrf_token=csrf(c), code=code)).data
     reset = app.test_client()
     reset.get("/recovery")
     data = dict(csrf_token=csrf(reset), username="tester")
     reset.post("/recovery", data=data)
     assert len(messages) == 2
+    assert re.fullmatch(r"[0-9]{6}", messages[-1][2])
     data.update(code=messages[-1][2], password="new-example-password")
     assert reset.post("/recovery", data=data).status_code == 302
     assert c.get("/api/history").status_code == 401
@@ -104,6 +107,7 @@ def test_saved_recovery_code(app):
     signin(c)
     response = c.post("/recovery", data=dict(csrf_token=csrf(c),password="test-password-123"))
     code = BeautifulSoup(response.data, "html.parser").find(id="backup-code").text
+    assert re.fullmatch(r"[0-9]{6}", code)
     c.post("/logout",data=dict(csrf_token=csrf(c)))
     c.get("/recovery")
     payload = dict(csrf_token=csrf(c),username="tester",password="new-test-password",code=code)
@@ -113,3 +117,30 @@ def test_saved_recovery_code(app):
     assert b"invalid or expired" in c.post("/recovery",data=payload).data
     assert c.post("/login",data=payload).status_code == 302
     assert c.get("/admin").status_code == 403
+
+def test_six_digit_recovery(app, monkeypatch):
+    app.config["MAIL_ENABLED"] = True
+    messages = []
+    monkeypatch.setattr("accounts.deliver", lambda *args: messages.append(args))
+    client = app.test_client()
+    signin(client)
+    numbers = iter([42, 0])
+    monkeypatch.setattr("accounts.secrets.randbelow", lambda limit: next(numbers))
+    request_code = dict(csrf_token=csrf(client), email="tester@example.org", password="test-password-123")
+    page = client.post("/recovery", data=request_code)
+    assert b'pattern="[0-9]{6}"' in page.data
+    assert messages[-1][2] == "000042"
+
+    def submit(code):
+        return client.post("/recovery", data=dict(csrf_token=csrf(client), code=code))
+
+    for invalid in ("", "12345", "1234567", "12a345", "１２３４５６", " 000042", "000042 "):
+        assert submit(invalid).status_code == 400
+    assert len(messages) == 1
+    for _ in range(5):
+        assert b"invalid or expired" in submit("111111").data
+    assert b"invalid or expired" in submit("000042").data
+    client.post("/recovery", data=request_code)
+    assert messages[-1][2] == "000000"
+    assert b"invalid or expired" in submit("000042").data
+    assert b"verified" in submit("000000").data
